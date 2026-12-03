@@ -13,7 +13,7 @@ import { meshes, countTris, simplify, restore } from './mesh.js';
 import { encode, deliver } from './export.js';
 import { icon } from './icons.js';
 import * as audio from './audio.js';
-import { generate, wantedMoves, limbs } from './generate.js';
+import { PARTICLES, particles, updateParticles, water, updateWater, floatAt } from './sim.js';
 
 const $ = id => document.getElementById(id);
 const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
@@ -78,6 +78,9 @@ let bone = -1;
 let tool = '', tab = 'Transform', frame = 0, playing = false, camView = false, dirty = false, busy = false;
 let undo = [], redo = [], last = '', timer = 0, saving = Promise.resolve(), zoom = 4, scroll = 0, picked = null, clipboard = null;
 const expanded = new Set();
+let selecting = null;  // Set of 'channel@frame' while multi-selecting
+const presets = () => { try { return JSON.parse(localStorage.presets || '[]'); } catch { return []; } };
+const storePresets = list => { try { localStorage.presets = JSON.stringify(list); } catch { alert('Could not save the preset. Storage may be full.'); } };
 
 const item = () => items.find(i => i.id === sel);
 const startSound = () => audio.start(S.sounds, buffers, frame / S.fps, S.duration);
@@ -137,7 +140,7 @@ function snapshot() {
   return clone({
     ...S,
     items: items.map(it => ({
-      id: it.id, type: it.type, name: it.name, billboard: it.billboard, overlay: it.overlay, clip: it.clip, preview: it.preview,
+      id: it.id, type: it.type, name: it.name, billboard: it.billboard, overlay: it.overlay, clip: it.clip, preview: it.preview, p: it.p && { ...it.p },
       position: it.object.position.toArray(), quaternion: it.object.quaternion.toArray(), scale: it.object.scale.toArray(), visible: it.object.visible,
       opacity: it.opacity, tint: it.tint,
       bones: it.bones.map(b => [b.position.toArray(), b.quaternion.toArray(), b.scale.toArray()])
@@ -153,6 +156,7 @@ function apply(data) {
   items = list.map(d => {
     const it = registry.get(d.id);
     Object.assign(it, { name: d.name, billboard: d.billboard, overlay: d.overlay, clip: d.clip, opacity: d.opacity, tint: d.tint });
+    if (d.p) it.p = { ...d.p };
     (it.overlay ? shot : scene).add(it.object);
     it.object.position.fromArray(d.position); it.object.quaternion.fromArray(d.quaternion); it.object.scale.fromArray(d.scale);
     it.object.visible = d.visible;
@@ -219,7 +223,14 @@ async function parse(files) {
 async function create(id, type, files, name) {
   const object = new THREE.Group();
   const it = { id, type, name, files, object, bones: [], rest: [], clip: -1, opacity: 1, tint: '#ffffff', billboard: false, overlay: false, preview: 0 };
-  if (type === 'image') {
+  if (type === 'particles') {
+    it.p = { kind: name, start: 0, length: 600, power: 1 };
+    object.add(particles(name));
+  } else if (type === 'water') {
+    it.p = { float: true };
+    const pool = water();
+    object.add(pool); it.pool = pool;
+  } else if (type === 'image') {
     const bmp = await createImageBitmap(files[0].blob, { imageOrientation: 'flipY' });
     const map = new THREE.Texture(bmp); map.flipY = false; map.colorSpace = THREE.SRGBColorSpace; map.needsUpdate = true;
     const w = 2 * Math.min(1, bmp.width / bmp.height), hh = w * bmp.height / bmp.width;
@@ -238,7 +249,7 @@ async function create(id, type, files, name) {
     // Bone poses move vertices outside the rest bounds, so do not cull skinned meshes.
     meshes(object).forEach(m => { m.castShadow = true; if (m.isSkinnedMesh) m.frustumCulled = false; });
   }
-  meshes(object).forEach(m => [m.material].flat().forEach(mat => { mat.userData.base = { color: mat.color?.clone(), opacity: mat.opacity, transparent: mat.transparent }; }));
+  if (type !== 'water') meshes(object).forEach(m => [m.material].flat().forEach(mat => { mat.userData.base = { color: mat.color?.clone(), opacity: mat.opacity, transparent: mat.transparent }; }));
   object.userData.item = id;
   registry.set(id, it);
   return it;
@@ -254,6 +265,42 @@ function material(it) {
     if (it.overlay) mat.depthTest = false;
     m.renderOrder = it.overlay ? 5 : 0;
   }));
+}
+function addThing(type, name) {
+  create(uid(), type, [], name).then(it => {
+    if (type === 'particles') { it.p.start = frame / S.fps; it.object.position.y = 1; }
+    add(it); commit(); refresh();
+  });
+}
+// Sample points that push the water: bones for characters, a grid over the base for anything else.
+function bodyPoints(it) {
+  if (it.bones.length) return it.bones.map(b => b.getWorldPosition(new THREE.Vector3()));
+  const box = new THREE.Box3().setFromObject(it.object), out = [];
+  for (const x of [0, 0.5, 1]) for (const z of [0, 0.5, 1]) for (const y of [0.05, 0.4])
+    out.push(new THREE.Vector3(THREE.MathUtils.lerp(box.min.x, box.max.x, x), THREE.MathUtils.lerp(box.min.y, box.max.y, y), THREE.MathUtils.lerp(box.min.z, box.max.z, z)));
+  return out;
+}
+// Runs water and particles; returns a function that undoes the temporary floating offsets.
+function simulate() {
+  const time = frame / S.fps;
+  items.filter(i => i.type === 'particles').forEach(i => updateParticles(i.object.children[0], i.p.kind, i.p, time));
+  const pools = items.filter(i => i.type === 'water' && i.object.visible);
+  if (!pools.length) return () => {};
+  const clock = playing || busy ? time : performance.now() / 1000;
+  const solid = items.filter(i => (i.type === 'model' || i.type === 'image') && !i.overlay && i.object.visible);
+  scene.updateMatrixWorld();
+  const lifted = [];
+  for (const pool of pools) {
+    pool.pool.updateMatrixWorld(true);
+    updateWater(pool.pool, solid.map(i => ({ id: i.id, points: bodyPoints(i) })), clock);
+    if (!pool.p.float) continue;
+    for (const i of solid) {
+      if (lifted.some(l => l[0] === i) || (gizmo.dragging && gizmo.object === i.object)) continue;
+      const lift = floatAt(pool.pool, i.object.position, clock);
+      if (lift) { lifted.push([i, i.object.position.y]); i.object.position.y += lift; }
+    }
+  }
+  return () => lifted.forEach(([i, y]) => { i.object.position.y = y; });
 }
 function add(it) {
   items.push(it); scene.add(it.object);
@@ -284,6 +331,7 @@ async function duplicate() {
   const it = await create(uid(), src.type, src.files, src.name + ' copy');
   if (P !== project) return;
   Object.assign(it, { billboard: src.billboard, overlay: src.overlay, opacity: src.opacity, tint: src.tint, clip: src.clip });
+  if (src.p) it.p = { ...src.p };
   add(it);
   if (src.overlay) shot.add(it.object);
   for (const p of ['position', 'quaternion', 'scale']) it.object[p].copy(src.object[p]);
@@ -354,10 +402,12 @@ function helpers(show) {
   }
 }
 function render(clean) {
+  const settle = simulate();
   helpers(!clean);
   scene.updateMatrixWorld();
   shotHelper.update();
   fx.render(scene, camView || clean ? shot : view, S.fx, frame / S.fps);
+  settle();
 }
 function thumbnail() {
   if (!canvas.width || !canvas.height) return '';
@@ -447,7 +497,7 @@ function drawTimeline() {
     for (const f of framesOf(r.chs)) {
       const x = fx2x(f);
       if (x < LABEL) continue;
-      const on = picked && picked.f === f && picked.chs.some(c => r.chs.includes(c));
+      const on = selecting ? r.chs.some(c => selecting.has(`${c}@${f}`)) : picked && picked.f === f && picked.chs.some(c => r.chs.includes(c));
       g.save(); g.translate(x, y + ROW / 2); g.rotate(Math.PI / 4);
       g.fillStyle = on ? '#fff' : color; g.fillRect(-5, -5, 10, 10); g.restore();
     }
@@ -494,6 +544,7 @@ tl.onpointerdown = e => {
   }
   else if (row) {
     const f = framesOf(row.chs).find(f => Math.abs(fx2x(f) - x) < 10);
+    if (f !== undefined && selecting) { drag = null; pickKeys(row.chs, f); return; }
     if (f !== undefined) { drag.mode = 'key'; picked = { chs: row.chs.filter(c => S.tracks[c]?.some(k => k.f === f)), f }; seek(f); }
     else drag.mode = 'pan';
     const long = drag;
@@ -566,6 +617,64 @@ function keyMenu() {
   ]);
 }
 
+// ---------- keyframe presets ----------
+function toggleSelect() {
+  selecting = selecting ? null : new Set();
+  $('multi').classList.toggle('on', !!selecting);
+  $('savePreset').hidden = !selecting;
+  $('savePreset').textContent = 'Save (0)';
+  drawTimeline();
+}
+function pickKeys(chs, f) {
+  const ids = chs.filter(c => S.tracks[c]?.some(k => k.f === f)).map(c => `${c}@${f}`);
+  const had = ids.every(i => selecting.has(i));
+  ids.forEach(i => (had ? selecting.delete(i) : selecting.add(i)));
+  $('savePreset').textContent = `Save (${selecting.size})`;
+  drawTimeline();
+}
+function savePreset() {
+  const chosen = [...(selecting || [])].map(id => { const [c, f] = id.split('@'); return [c, S.tracks[c]?.find(k => k.f === +f)]; }).filter(x => x[1]);
+  if (!chosen.length) return alert('Tap the keyframe diamonds you want first.');
+  const name = prompt('Preset name', 'My preset')?.trim();
+  if (!name) return;
+  const first = Math.min(...chosen.map(x => x[1].f));
+  const keys = chosen.map(([c, k]) => {
+    const [kind, id, a, b] = c.split('|');
+    const out = { kind, prop: kind === 'cam' ? id : kind === 'm' ? a : b, t: (k.f - first) / S.fps, v: [...k.v], e: k.e, b: k.b };
+    if (kind === 'fx') { out.fxName = id; out.prop = a; }
+    if (kind === 'b') out.bone = items.find(i => i.id === id)?.bones[a]?.name;
+    // Positions are stored as movement from where the preset starts, so they do not teleport models.
+    if (out.prop === 'position') { const base = S.tracks[c].find(x => chosen.some(y => y[0] === c && y[1] === x)).v; out.v = k.v.map((v, i) => v - base[i]); }
+    return out;
+  });
+  storePresets([...presets().filter(p => p.name !== name), { name, keys }]);
+  toggleSelect();
+  tool = 'presets'; refresh();
+}
+function applyPreset(preset) {
+  const it = item(), bases = new Map();
+  let used = 0;
+  for (const k of preset.keys) {
+    let ch = null;
+    if (k.kind === 'cam') ch = `cam|${k.prop}`;
+    else if (k.kind === 'fx') {
+      const name = k.fxName;
+      if (name && S.fx[name]) ch = `fx|${name}|${k.prop}`;
+    } else if (it && k.kind === 'm') ch = `m|${it.id}|${k.prop}`;
+    else if (it) { const i = it.bones.findIndex(b => b.name === k.bone); if (i >= 0) ch = `b|${it.id}|${i}|${k.prop}`; }
+    const c = ch && channel(ch);
+    if (!c) continue;
+    if (!bases.has(ch)) bases.set(ch, c.get());
+    const f = frame + Math.round(k.t * S.fps);
+    setKey(S.tracks, ch, f, k.prop === 'position' ? k.v.map((v, i) => v + bases.get(ch)[i]) : [...k.v]);
+    Object.assign(S.tracks[ch].find(x => x.f === f), { e: k.e, b: k.b });
+    S.duration = Math.max(S.duration, Math.ceil(f / S.fps));
+    used++;
+  }
+  if (!used) return alert('Nothing matched. Select the model you want first. Bone presets need bones with the same names.');
+  evaluate(frame); commit(); refresh();
+}
+
 // ---------- graph editor ----------
 function graph(chs) {
   if (!Array.isArray(chs)) chs = picked?.chs || targetChannels();
@@ -620,38 +729,13 @@ function graph(chs) {
   draw();
 }
 
-// ---------- generate a movie ----------
-let spot = null, picking = false, request = '';
-function makeMovie(seconds) {
-  const cast = items.filter(i => i.type === 'model' && i.object.visible);
-  if (!cast.length) return alert('Import at least one 3D model first (Import in the bottom toolbar).');
-  const actors = cast.filter(i => Object.keys(limbs(i.bones)).length), props = cast.filter(i => !actors.includes(i));
-  if (!actors.length && !confirm(`Uh oh. I only found ${cast.length} object(s) with no arms, legs or head I can move, so they can't act. I can make a simple movie where they slide, hop and spin. Make that?`)) return;
-  const asked = wantedMoves(request);
-  if (request.trim() && !asked.length && !confirm("I don't know any of those moves yet. I know: walk, run, wave, dance, jump, spin, bow, cheer, nod and punch. Make a general movie instead?")) return;
-  if (Object.keys(S.tracks).some(c => !c.startsWith('fx|')) && !confirm('This replaces the current movement and camera animation. Undo brings it back. Continue?')) return;
-  play(false);
-  const length = Math.max(Math.ceil(asked.length * 2), seconds);
-  const movie = generate({ text: request, seconds: length, fps: S.fps, actors, props, spot });
-  for (const c of Object.keys(S.tracks)) if (!c.startsWith('fx|')) delete S.tracks[c];
-  Object.assign(S.tracks, movie.tracks);
-  cast.forEach(i => { i.clip = -1; i.mixer?.stopAllAction(); });
-  S.duration = length;
-  // Replace only the sounds an earlier movie added.
-  S.sounds = S.sounds.filter(s => !s.auto);
-  const made = new Map();
-  const jobs = movie.sounds.map(async s => {
-    if (!made.has(s.name)) made.set(s.name, (async () => { const id = uid(), blob = audio.builtin(s.name); clips.set(id, { name: s.name, blob }); buffers.set(id, await audio.decode(blob)); return id; })());
-    return { id: uid(), asset: await made.get(s.name), name: s.name, start: s.start, volume: s.volume, auto: true };
-  });
-  Promise.all(jobs).then(list => {
-    S.sounds.push(...list);
-    sel = null; tool = ''; frame = 0; scroll = 0;
-    setCamView(true); evaluate(0); commit(); refresh(); play(true);
-  });
-}
-
 // ---------- panels ----------
+function removeItem(it) {
+  if (!confirm(`Delete "${it.name}" from the scene?`)) return;
+  it.object.removeFromParent(); items = items.filter(i => i !== it);
+  Object.keys(S.tracks).filter(c => c.split('|')[1] === it.id).forEach(c => delete S.tracks[c]);
+  sel = null; commit(); refresh();
+}
 // A labelled slider + number box with its own keyframe diamond.
 function control(label, value, min, max, stepSize, write, chs) {
   const range = h('input', { type: 'range', min, max, step: stepSize, value });
@@ -705,7 +789,7 @@ const panels = {
   import() {
     const list = items.map(i => h('button', { className: 'row-item', onclick: () => { sel = i.id; tool = 'object'; refresh(); } },
       h('b', {}, i.name),
-      h('small', {}, `${i.files[0].name.split('.').pop().toUpperCase()} · ${(i.files.reduce((n, f) => n + f.blob.size, 0) / 1e6).toFixed(2)} MB` + (i.type === 'model' ? ` · ${countTris(i.object, true).toLocaleString()} polygons` : ' · image'))));
+      h('small', {}, !i.files.length ? i.type : `${i.files[0].name.split('.').pop().toUpperCase()} · ${(i.files.reduce((n, f) => n + f.blob.size, 0) / 1e6).toFixed(2)} MB` + (i.type === 'model' ? ` · ${countTris(i.object, true).toLocaleString()} polygons` : ' · image'))));
     return [h('div', { className: 'chips' },
       btn('3D models', () => pick('', true, importFiles), 'accent'),
       btn('Images', () => pick('image/*', true, importFiles), 'accent')),
@@ -742,12 +826,7 @@ const panels = {
           btn(it.object.visible ? 'Hide' : 'Show', () => { it.object.visible = !it.object.visible; edited(visibility); refresh(); }),
           btn('Visibility key', () => toggleKey(visibility), keyed(visibility) ? 'on' : ''),
           btn('UNRENDER', () => { tool = 'unrender'; refresh(); }),
-          btn('Delete', () => {
-            if (!confirm(`Delete "${it.name}" from the scene?`)) return;
-            it.object.removeFromParent(); items = items.filter(i => i !== it);
-            Object.keys(S.tracks).filter(c => c.split('|')[1] === it.id).forEach(c => delete S.tracks[c]);
-            sel = null; commit(); refresh();
-          }, 'danger')),
+          btn('Delete', () => removeItem(it), 'danger')),
         it.type === 'image' ? h('div', { className: 'chips' },
           btn('Face camera', () => { it.billboard = !it.billboard; commit(); refresh(); }, it.billboard ? 'on' : ''),
           btn('Screen overlay', () => {
@@ -811,17 +890,6 @@ const panels = {
         btn('Use colour only', () => { S.backdrop = false; environment(); commit(); }),
         btn('Sky or backdrop plane', () => pick('image/*', false, async f => { await importFiles(f); const it = item(); if (it?.type === 'image') { it.object.scale.setScalar(6); it.object.position.set(0, 4, -8); commit(); } })))];
   },
-  generate() {
-    const words = h('textarea', { rows: 3, value: request, placeholder: 'Example: make a 30 second movie where they walk in, wave, dance and bow', oninput: () => { request = words.value; } });
-    const length = h('input', { type: 'number', min: 4, max: 120, value: 30 });
-    return [words, field('Length (seconds)', length),
-      h('div', { className: 'chips' }, btn(spot ? 'Spot chosen ✓ (change)' : 'Pick a spot (optional)', () => { picking = true; tool = ''; if (camView) setCamView(false); refresh(); alert('Tap the floor where the action should happen.'); })),
-      btn('Generate movie', () => {
-        const typed = request.match(/(\d+)\s*(s\b|sec)/i);
-        makeMovie(Math.max(4, Math.min(120, Number(typed?.[1] || length.value) || 30)));
-      }, 'wide accent'),
-      h('p', { className: 'note' }, 'Free and works offline. It follows move words (walk, run, wave, dance, jump, spin, bow, cheer, nod, punch). It does not understand full stories. Rigged characters act; other objects only move.')];
-  },
   sound() {
     const s = S.sounds.find(x => x.id === sel);
     return [
@@ -838,6 +906,30 @@ const panels = {
           btn('Duplicate', () => { const copy = { ...s, id: uid(), start: frame / S.fps }; S.sounds.push(copy); sel = copy.id; commit(); refresh(); }),
           btn('Delete', () => { audio.stop(); S.sounds = S.sounds.filter(x => x !== s); sel = null; commit(); refresh(); }, 'danger'))
       ] : [])];
+  },
+  particles() {
+    const it = item()?.type === 'particles' ? item() : null;
+    return [h('div', { className: 'chips' }, Object.keys(PARTICLES).map(n => btn(n, () => addThing('particles', n)))),
+      h('p', { className: 'note' }, 'Added at the playhead. Press play to see it. Use Object to move it.'),
+      h('div', { className: 'chips' }, items.filter(i => i.type === 'particles').map(i => btn(i.name, () => { sel = i.id; refresh(); }, i.id === sel ? 'on' : ''))),
+      ...(it ? [
+        control('Start (s)', it.p.start, 0, S.duration, 0.05, v => { it.p.start = v; }),
+        control('Lasts (s)', Math.min(it.p.length, S.duration), 0.1, S.duration, 0.1, v => { it.p.length = v; }),
+        control('Power', it.p.power, 0.2, 3, 0.05, v => { it.p.power = v; }),
+        h('div', { className: 'chips' }, btn('Move it', () => { tool = 'object'; refresh(); }), btn('Delete', () => removeItem(it), 'danger'))] : [])];
+  },
+  water() {
+    const it = item()?.type === 'water' ? item() : null;
+    return [h('div', { className: 'chips' }, btn('Add water pool', () => addThing('water', 'Pool'), 'accent'), items.filter(i => i.type === 'water').map(i => btn(i.name, () => { sel = i.id; refresh(); }, i.id === sel ? 'on' : ''))),
+      h('p', { className: 'note' }, 'Move models through the water to make waves and foam. Drag the pool with its handles, or use Scale to resize it.'),
+      ...(it ? [h('div', { className: 'chips' }, modeChips(), btn('Models float', () => { it.p.float = !it.p.float; commit(); panel(); }, it.p.float ? 'on' : ''), btn('Delete', () => removeItem(it), 'danger'))] : [])];
+  },
+  presets() {
+    const list = presets();
+    return [h('p', { className: 'note' }, 'Tap Select above the timeline, tap diamonds, then Save. To use a preset, select a model, move the playhead and tap its name.'),
+      ...(list.length ? list.map(p => h('div', { className: 'chips' },
+        btn(`${p.name} (${p.keys.length})`, () => applyPreset(p), 'accent'),
+        btn('Delete', () => { if (confirm(`Delete preset "${p.name}"?`)) { storePresets(list.filter(x => x !== p)); panel(); } }, 'danger'))) : [h('p', { className: 'note' }, 'No presets yet.')])];
   },
   lighting() {
     const l = S.light;
@@ -959,13 +1051,6 @@ canvas.addEventListener('pointerup', e => {
     if (found >= 0) { bone = found; refresh(); }
     return;
   }
-  if (picking) {
-    const floor = new THREE.Raycaster();
-    floor.setFromCamera(new THREE.Vector2(x / r.width * 2 - 1, 1 - y / r.height * 2), view);
-    const hit = floor.ray.intersectPlane(new THREE.Plane(new THREE.Vector3(0, 1, 0), 0), new THREE.Vector3());
-    if (hit && hit.length() < 30) { spot = { x: hit.x, z: hit.z }; picking = false; tool = 'generate'; refresh(); }
-    return;
-  }
   const ray = new THREE.Raycaster();
   ray.setFromCamera(new THREE.Vector2(x / r.width * 2 - 1, 1 - y / r.height * 2), view);
   let o = ray.intersectObjects(items.filter(i => i.object.visible && !i.overlay).map(i => i.object), true)[0]?.object;
@@ -1031,7 +1116,7 @@ async function openProject(meta) {
     registry = new Map();
     const { state, assets } = upgrade(data, meta);
     bgTexture = null;
-    clips = new Map(); buffers = new Map(); spot = null; picking = false; request = '';
+    clips = new Map(); buffers = new Map(); selecting = null;
     for (const s of state.sounds || []) {
       if (clips.has(s.asset)) continue;
       const file = assets.find(a => a.id === s.asset).files[0];
@@ -1167,7 +1252,7 @@ async function settings() {
 
 // ---------- wiring ----------
 document.querySelectorAll('[data-icon]').forEach(e => e.insertAdjacentHTML('afterbegin', icon(e.dataset.icon)));
-for (const [id, label] of [['import', 'Import'], ['generate', 'Generate'], ['object', 'Object'], ['pose', 'Pose'], ['camera', 'Camera'], ['effects', 'Effects'], ['sound', 'Sound'], ['background', 'Background'], ['lighting', 'Lighting'], ['text', 'Text'], ['unrender', 'UNRENDER'], ['settings', 'Settings']]) {
+for (const [id, label] of [['import', 'Import'], ['particles', 'Particles'], ['water', 'Water'], ['presets', 'Presets'], ['object', 'Object'], ['pose', 'Pose'], ['camera', 'Camera'], ['effects', 'Effects'], ['sound', 'Sound'], ['background', 'Background'], ['lighting', 'Lighting'], ['text', 'Text'], ['unrender', 'UNRENDER'], ['settings', 'Settings']]) {
   const b = btn(label, () => {
     tool = tool === id ? '' : id;
     if (tool === 'effects' && !S.fx[sel]) sel = Object.keys(S.fx)[0] || sel;
@@ -1193,6 +1278,8 @@ $('graph').onclick = () => graph();
 $('zoomIn').onclick = () => { zoom = Math.min(30, zoom * 1.5); drawTimeline(); };
 $('zoomOut').onclick = () => { zoom = Math.max(0.5, zoom / 1.5); drawTimeline(); };
 $('collapse').onclick = () => { $('editor').classList.toggle('slim'); drawTimeline(); };
+$('multi').onclick = toggleSelect;
+$('savePreset').onclick = savePreset;
 $('length').onclick = () => {
   const v = Number(prompt('Animation length in seconds (1 to 600)', S.duration));
   if (!(v >= 1 && v <= 600)) return;

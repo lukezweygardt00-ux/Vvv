@@ -131,8 +131,15 @@ with sync_playwright() as p:
         print('EXPORT:', pg.inner_text('.dialog'))
     pg.screenshot(path='shots/export.png'); pg.click('.dialog button:has-text("Cancel / close")')
     assert pg.inner_text('#quality') == 'LOW-POLY'
-    tool('generate'); pg.fill('#panelBody textarea', 'a 12 second movie: walk in, wave, dance'); body('Generate movie').click()
-    pg.wait_for_function("document.querySelector('#time').textContent.endsWith('00:12.00')"); pg.wait_for_timeout(1500); pg.screenshot(path='shots/movie.png'); step('generate movie')
+    tool('particles'); body('Blood').click(); body('Fire').click(); tool('water'); body('Add water pool').click(); pg.wait_for_timeout(500)
+    pg.click('#close'); pg.click('#play'); pg.wait_for_timeout(2500); pg.screenshot(path='shots/water.png'); pg.click('#play'); step('particles and water')
+    pg.click('#multi'); seek(0) if False else None
+    t = pg.locator('#timeline').bounding_box(); seek(116)
+    pg.mouse.click(t['x'] + 116, t['y'] + 24 + 14); assert pg.inner_text('#savePreset') != 'Save (0)'
+    pg.remove_listener('dialog', dialog); pg.once('dialog', lambda d: d.accept('Hop')); pg.click('#savePreset'); pg.on('dialog', dialog)
+    pg.wait_for_selector('#panelBody button:has-text("Hop")'); step('save keyframe preset')
+    tool('import'); pg.locator('#panelBody .row-item', has_text='rig').click(); tool('presets'); body('Hop').click(); step('apply preset')
+    assert pg.locator('#tools [data-tool=generate]').count() == 0
     pg.click('#back'); pg.wait_for_selector('#home', state='visible'); pg.screenshot(path='shots/home.png')
     pg.locator('#all .more').first.click(); pg.click('.dialog button:has-text("Duplicate")'); pg.wait_for_function("document.querySelectorAll('#all .card').length==2")
     pg.locator('#all .more').first.click(); pg.click('.dialog button:has-text("Delete")'); pg.wait_for_function("document.querySelectorAll('#all .card').length==1"); step('project menu')

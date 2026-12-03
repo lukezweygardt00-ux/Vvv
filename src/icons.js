@@ -10,7 +10,9 @@ const P = {
   import: 'M12 4v11M7 10l5 5 5-5M4 20h16', object: 'M12 3l8 4.500v9L12 21l-8-4.500v-9zM4 7.500l8 4.500 8-4.500M12 12v9',
   pose: 'M12 3a2 2 0 100 4 2 2 0 000-4M5 9l7 1 7-1M12 10v5M12 15l-4 6M12 15l4 6', camera: 'M3 7h12v10H3zM15 11l6-4v10l-6-4',
   effects: 'M12 3l2 6 6 2-6 2-2 8-2-8-6-2 6-2z', fx: 'M12 4l2 6 6 2-6 2-2 6-2-6-6-2 6-2z', background: 'M3 5h18v14H3zM3 17l6-6 5 5 3-3 4 4',
-  generate: 'M4 20L16 8M14 6l4 4M7 3v4M5 5h4M19 14v4M17 16h4',
+  particles: 'M12 4v3M12 17v3M4 12h3M17 12h3M7 7l1 1M16 16l1 1M17 7l-1 1M8 16l-1 1M12 12h.1',
+  water: 'M3 8q3-3 6 0t6 0 6 0M3 13q3-3 6 0t6 0 6 0M3 18q3-3 6 0t6 0 6 0',
+  presets: 'M6 3h12v18l-6-4-6 4z',
   sound: 'M9 18V5l11-2v13M6 15a3 3 0 100 6 3 3 0 000-6M17 13a3 3 0 100 6 3 3 0 000-6',
   lighting: 'M9 18h6M10 21h4M12 3a6 6 0 00-3 11v2h6v-2a6 6 0 00-3-11', text: 'M5 6V4h14v2M12 4v16M9 20h6',
   unrender: 'M12 3l9 16H3zM7.500 11h9L12 19z', settings: 'M4 7h10M18 7h2M4 17h2M10 17h10M16 5v4M8 15v4'
