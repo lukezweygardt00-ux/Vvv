@@ -13,6 +13,7 @@ import { meshes, countTris, simplify, restore } from './mesh.js';
 import { encode, deliver } from './export.js';
 import { icon } from './icons.js';
 import * as audio from './audio.js';
+import { LIQUIDS, fluid, updateFluid } from './fluid.js';
 import { PARTICLES, particles, updateParticles, water, updateWater, sinkAt } from './sim.js';
 
 const $ = id => document.getElementById(id);
@@ -226,6 +227,9 @@ async function create(id, type, files, name) {
   if (type === 'particles') {
     it.p = { kind: name, start: 0, length: 600, power: 1 };
     object.add(particles(name));
+  } else if (type === 'fluid') {
+    it.p = { kind: name, flow: 3 };
+    object.add(fluid(name));
   } else if (type === 'water') {
     it.p = { depth: 0.6 };
     const pool = water();
@@ -249,7 +253,7 @@ async function create(id, type, files, name) {
     // Bone poses move vertices outside the rest bounds, so do not cull skinned meshes.
     meshes(object).forEach(m => { m.castShadow = true; if (m.isSkinnedMesh) m.frustumCulled = false; });
   }
-  if (type !== 'water') meshes(object).forEach(m => [m.material].flat().forEach(mat => { mat.userData.base = { color: mat.color?.clone(), opacity: mat.opacity, transparent: mat.transparent }; }));
+  if (type !== 'water' && type !== 'fluid') meshes(object).forEach(m => [m.material].flat().forEach(mat => { mat.userData.base = { color: mat.color?.clone(), opacity: mat.opacity, transparent: mat.transparent }; }));
   object.userData.item = id;
   registry.set(id, it);
   return it;
@@ -269,6 +273,7 @@ function material(it) {
 function addThing(type, name) {
   create(uid(), type, [], name).then(it => {
     if (type === 'particles') { it.p.start = frame / S.fps; it.object.position.y = 1; }
+    if (type === 'fluid') it.object.position.y = 2.6;
     add(it); commit(); refresh();
   });
 }
@@ -280,10 +285,43 @@ function bodyPoints(it) {
     out.push(new THREE.Vector3(THREE.MathUtils.lerp(box.min.x, box.max.x, x), THREE.MathUtils.lerp(box.min.y, box.max.y, y), THREE.MathUtils.lerp(box.min.z, box.max.z, z)));
   return out;
 }
+// Spheres the liquid bounces off: along every bone, or filling a plain object's box.
+function colliders(time) {
+  const out = [], seen = colliders.seen ||= new Map();
+  for (const it of items) {
+    if (it.type !== 'model' || !it.object.visible) continue;
+    let points = [], r = 0.17;
+    if (it.bones.length) for (const b of it.bones) {
+      const a = b.getWorldPosition(new THREE.Vector3()), parent = b.parent.isBone && b.parent.getWorldPosition(new THREE.Vector3());
+      points.push(a);
+      if (parent) points.push(a.clone().lerp(parent, 0.5));
+    } else {
+      const box = new THREE.Box3().setFromObject(it.object), size = box.getSize(new THREE.Vector3());
+      r = Math.max(0.12, Math.min(size.x, size.y, size.z) / 4);
+      const n = ['x', 'y', 'z'].map(a => Math.max(1, Math.min(6, Math.ceil(size[a] / r / 1.5))));
+      for (let x = 0; x < n[0]; x++) for (let y = 0; y < n[1]; y++) for (let z = 0; z < n[2]; z++)
+        points.push(new THREE.Vector3(box.min.x + size.x * (x + 0.5) / n[0], box.min.y + size.y * (y + 0.5) / n[1], box.min.z + size.z * (z + 0.5) / n[2]));
+    }
+    points.forEach((c, i) => {
+      const key = it.id + ':' + i, old = seen.get(key), dt = old ? time - old.t : 0;
+      const v = dt > 0.005 && dt < 0.2 ? c.clone().sub(old.c).divideScalar(dt).clampLength(0, 6) : new THREE.Vector3();
+      seen.set(key, { c, t: time });
+      out.push({ c, r, v });
+    });
+  }
+  return out;
+}
 // Runs water and particles; returns a function that undoes the temporary floating offsets.
 function simulate() {
   const time = frame / S.fps;
   items.filter(i => i.type === 'particles').forEach(i => updateParticles(i.object.children[0], i.p.kind, i.p, time));
+  const clockNow = playing || busy ? time : performance.now() / 1000;
+  const liquids = items.filter(i => i.type === 'fluid' && i.object.visible);
+  if (liquids.length) {
+    scene.updateMatrixWorld();
+    const solids = colliders(clockNow);
+    liquids.forEach(i => updateFluid(i.object.children[0], i.p.kind, i.p, solids, clockNow));
+  }
   const pools = items.filter(i => i.type === 'water' && i.object.visible);
   if (!pools.length) return () => {};
   const clock = playing || busy ? time : performance.now() / 1000;
@@ -906,6 +944,13 @@ const panels = {
           btn('Delete', () => { audio.stop(); S.sounds = S.sounds.filter(x => x !== s); sel = null; commit(); refresh(); }, 'danger'))
       ] : [])];
   },
+  liquid() {
+    const it = item()?.type === 'fluid' ? item() : null;
+    return [h('div', { className: 'chips' }, Object.keys(LIQUIDS).map(n => btn('Pour ' + n, () => addThing('fluid', n)))),
+      h('p', { className: 'note' }, 'Liquid pours from the tap point, flows on the floor and bounces off your models. Move the tap with its handles.'),
+      h('div', { className: 'chips' }, items.filter(i => i.type === 'fluid').map(i => btn(i.name, () => { sel = i.id; refresh(); }, i.id === sel ? 'on' : ''))),
+      ...(it ? [control('Flow (0 stops)', it.p.flow, 0, 6, 1, v => { it.p.flow = v; }), h('div', { className: 'chips' }, modeChips(false), btn('Delete', () => removeItem(it), 'danger'))] : [])];
+  },
   particles() {
     const it = item()?.type === 'particles' ? item() : null;
     return [h('div', { className: 'chips' }, Object.keys(PARTICLES).map(n => btn(n, () => addThing('particles', n)))),
@@ -1251,7 +1296,7 @@ async function settings() {
 
 // ---------- wiring ----------
 document.querySelectorAll('[data-icon]').forEach(e => e.insertAdjacentHTML('afterbegin', icon(e.dataset.icon)));
-for (const [id, label] of [['import', 'Import'], ['particles', 'Particles'], ['water', 'Water'], ['presets', 'Presets'], ['object', 'Object'], ['pose', 'Pose'], ['camera', 'Camera'], ['effects', 'Effects'], ['sound', 'Sound'], ['background', 'Background'], ['lighting', 'Lighting'], ['text', 'Text'], ['unrender', 'UNRENDER'], ['settings', 'Settings']]) {
+for (const [id, label] of [['import', 'Import'], ['particles', 'Particles'], ['water', 'Water'], ['liquid', 'Liquid'], ['presets', 'Presets'], ['object', 'Object'], ['pose', 'Pose'], ['camera', 'Camera'], ['effects', 'Effects'], ['sound', 'Sound'], ['background', 'Background'], ['lighting', 'Lighting'], ['text', 'Text'], ['unrender', 'UNRENDER'], ['settings', 'Settings']]) {
   const b = btn(label, () => {
     tool = tool === id ? '' : id;
     if (tool === 'effects' && !S.fx[sel]) sel = Object.keys(S.fx)[0] || sel;
