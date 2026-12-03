@@ -94,6 +94,20 @@ with sync_playwright() as p:
     print(pg.inner_text('.stats')); pg.screenshot(path='shots/unrender.png'); step('unrender')
 
     pg.click('#close'); pg.click('#camview'); pg.click('#play'); pg.wait_for_timeout(1500); pg.screenshot(path='shots/editor.png'); pg.click('#play'); step('play')
+    for w, hh in [(390, 800), (360, 640), (800, 360)]:
+        pg.set_viewport_size({'width': w, 'height': hh}); tool('pose'); pg.wait_for_timeout(400)
+        t = pg.locator('#timeline').bounding_box(); pn = pg.locator('#panel').bounding_box(); nav = pg.locator('#tools').bounding_box()
+        assert t['height'] >= 50 and t['y'] + t['height'] <= pn['y'] + 1 and nav['y'] + nav['height'] <= hh + 1, (w, hh, t, pn, nav)
+        pg.screenshot(path=f'shots/panel{hh}.png'); pg.click('#play'); assert not pg.is_visible('#panel')
+        a = pg.inner_text('#time'); pg.wait_for_timeout(700); assert pg.inner_text('#time') != a; pg.click('#play')
+    pg.set_viewport_size({'width': 390, 'height': 800}); step('timeline stays visible and playback runs')
+    before = pg.locator('#timeline').bounding_box()['height']; s_ = pg.locator('#sizer').bounding_box()
+    pg.mouse.move(195, s_['y'] + 9); pg.mouse.down(); pg.mouse.move(195, s_['y'] - 150, steps=5); pg.mouse.up(); pg.wait_for_timeout(200)
+    after = pg.locator('#timeline').bounding_box()['height']; assert after > before + 100, (before, after); pg.screenshot(path='shots/tall.png')
+    tool('pose'); pg.wait_for_timeout(400); assert pg.locator('#timeline').bounding_box()['height'] >= 50; pg.click('#close')
+    answers = []
+    pg.remove_listener('dialog', dialog); pg.once('dialog', lambda d: d.accept('12')); pg.click('#length'); pg.wait_for_function("document.querySelector('#time').textContent.endsWith('00:12.00')"); pg.on('dialog', dialog)
+    step('timeline resizes and lengthens')
     pg.click('#save'); pg.wait_for_selector('#status:text("Saved")')
     pg.reload(); pg.locator('#all .card').first.click(); pg.wait_for_selector('#editor', state='visible')
     assert pg.inner_text('#quality') == 'LOW-POLY'

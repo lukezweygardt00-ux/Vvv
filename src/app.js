@@ -354,7 +354,7 @@ function loop(now) {
   requestAnimationFrame(loop);
   if (busy) return;
   if (playing) {
-    const f = (startFrame + Math.floor((now - startAt) / 1000 * S.fps)) % (end() + 1);
+    const f = (startFrame + Math.floor(Math.max(0, now - startAt) / 1000 * S.fps)) % (end() + 1);
     if (f !== frame) { frame = f; evaluate(frame); drawTimeline(); }
   }
   layout();
@@ -362,6 +362,12 @@ function loop(now) {
   render(false);
 }
 function play(on = !playing) {
+  if (on) {
+    if (!Object.values(S.tracks).some(k => k.length > 1) && !items.some(i => i.clip >= 0) && !S.fx.Shake?.on)
+      return alert('Nothing moves yet. Add a keyframe, drag the white playhead to a later time, then move the object or bone and add another keyframe.\n\nFor an animation that came with your model: Object > Animation > File animation.');
+    // Close the tool panel so the whole animation and timeline are visible.
+    if (tool) { tool = ''; refresh(); }
+  }
   playing = on;
   startAt = performance.now(); startFrame = frame >= end() ? 0 : frame;
   fx.reset();
@@ -442,6 +448,7 @@ function drawTimeline() {
   if (x >= LABEL) { g.fillStyle = '#fff'; g.fillRect(x - 1, 0, 2, hh); g.fillRect(x - 5, 0, 10, 6); }
   const t = f => `${String(Math.floor(f / S.fps / 60)).padStart(2, '0')}:${String(Math.floor(f / S.fps) % 60).padStart(2, '0')}.${String(f % S.fps).padStart(2, '0')}`;
   $('time').textContent = `${t(frame)} / ${t(end())}`;
+  $('length').textContent = `Length ${S.duration}s`;
   $('key').classList.toggle('on', !!keyed(targetChannels()));
 }
 const touches = new Map();
@@ -811,6 +818,7 @@ function panel() {
   const box = $('panel');
   const open = !!panels[tool];
   box.hidden = !open;
+  $('editor').classList.toggle('open', open);
   document.querySelectorAll('#tools button').forEach(b => b.classList.toggle('on', b.dataset.tool === tool));
   if (!open) return;
   const at = $('panelBody').scrollTop;
@@ -1076,6 +1084,21 @@ $('graph').onclick = () => graph();
 $('zoomIn').onclick = () => { zoom = Math.min(30, zoom * 1.5); drawTimeline(); };
 $('zoomOut').onclick = () => { zoom = Math.max(0.5, zoom / 1.5); drawTimeline(); };
 $('collapse').onclick = () => { $('editor').classList.toggle('slim'); drawTimeline(); };
+$('length').onclick = () => {
+  const v = Number(prompt('Animation length in seconds (1 to 600)', S.duration));
+  if (!(v >= 1 && v <= 600)) return;
+  S.duration = v; seek(frame); commit(); refresh();
+};
+// Drag the handle above the playback controls to make the timeline taller or shorter.
+const setDock = px => {
+  const max = document.querySelector('main').clientHeight - 120;
+  $('dock').style.setProperty('--dock', Math.max(220, Math.min(max, px)) + 'px');
+  $('dock').classList.add('sized');
+};
+let resize = null;
+$('sizer').onpointerdown = e => { $('sizer').setPointerCapture(e.pointerId); resize = { y: e.clientY, h: $('dock').offsetHeight }; };
+$('sizer').onpointermove = e => { if (resize) setDock(resize.h + resize.y - e.clientY); };
+$('sizer').onpointerup = $('sizer').onpointercancel = () => { resize = null; };
 $('close').onclick = () => { tool = ''; refresh(); };
 $('grab').onclick = () => $('panel').classList.toggle('tall');
 // Viewport tools: choose what a one-finger drag does.
