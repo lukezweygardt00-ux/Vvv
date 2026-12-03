@@ -4,23 +4,43 @@
 <title>3D Animation Studio</title><link rel="stylesheet" href="style.css"></head>
 <body>
 <section id="home">
-  <header><img src="logo.svg" alt=""><h1>3D Animation <b>Studio</b></h1></header>
-  <button id="new" class="primary">+ Create New Project</button>
+  <header><img src="logo.svg" alt=""><h1>3D Animation <b>Studio</b></h1><button id="appSettings" data-icon="settings" aria-label="Settings"></button></header>
+  <button id="new" class="accent" data-icon="plus"><span>New project</span></button>
   <p id="storage"></p>
-  <h2>Recent Projects</h2><div id="recent" class="row"></div>
+  <h2 id="recentTitle">Recent Projects</h2><div id="recent" class="strip"></div>
   <h2>All Projects</h2><div id="all" class="grid"></div>
 </section>
 <section id="editor" hidden>
-  <header><button id="back">Home</button><span id="title"></span><span id="status"></span><button id="save" class="primary">Save</button></header>
-  <div id="view"></div>
-  <p id="warn" hidden>Performance Warning: You have more than 5 3D models in your scene. This may affect performance on your device.</p>
-  <div id="models" class="row"></div>
-  <nav>
-    <button data-mode="translate">Move</button><button data-mode="rotate">Rotate</button><button data-mode="scale">Scale</button>
-    <button id="hide">Hide/Show</button><button id="dup">Duplicate</button><button id="ren">Rename</button><button id="del">Delete</button>
-    <button id="focus">Focus</button><button id="reset">Reset view</button>
-  </nav>
-  <label class="primary">Import model<input id="file" type="file" multiple hidden></label>
+  <header id="top">
+    <button id="back" data-icon="back" aria-label="Back"></button><span id="title"></span>
+    <span id="quality"></span><span id="status"></span><button id="save">Save</button><button id="export" class="accent">Export</button>
+  </header>
+  <main>
+    <div id="view"><div id="stage"></div>
+      <div id="vtools">
+        <button id="orbit" class="on" data-icon="orbit" aria-label="Orbit"></button><button id="pan" data-icon="pan" aria-label="Pan"></button>
+        <button id="dolly" data-icon="dolly" aria-label="Zoom in"></button><button id="focus" data-icon="focus" aria-label="Focus selected"></button>
+        <button id="reset" data-icon="reset" aria-label="Reset view"></button><button id="camview" data-icon="camview" aria-label="Camera view"></button>
+      </div>
+      <p id="warn" hidden>Performance Warning: You have more than 5 3D models in your scene. This may affect performance on your device.</p>
+    </div>
+    <div id="dock">
+      <div id="playbar">
+        <span id="time"></span>
+        <button id="prev" data-icon="prev" aria-label="Previous keyframe"></button>
+        <button id="play" data-icon="play" aria-label="Play"></button>
+        <button id="next" data-icon="next" aria-label="Next keyframe"></button>
+        <button id="key" class="diamond" aria-label="Keyframe"></button>
+        <button id="graph" data-icon="graph" aria-label="Graph"></button>
+        <button id="undo" data-icon="undo" aria-label="Undo"></button><button id="redo" data-icon="redo" aria-label="Redo"></button>
+        <button id="zoomOut" data-icon="minus" aria-label="Zoom timeline out"></button><button id="zoomIn" data-icon="plus" aria-label="Zoom timeline in"></button>
+        <button id="collapse" data-icon="collapse" aria-label="Collapse timeline"></button>
+      </div>
+      <canvas id="timeline"></canvas>
+      <div id="panel" hidden><div id="grab"><i></i></div><button id="close">Done</button><div id="panelBody"></div></div>
+      <nav id="tools"></nav>
+    </div>
+  </main>
 </section>
 <script src="app.js"></script>
 </body></html>

@@ -3,330 +3,1113 @@ import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { TransformControls } from 'three/examples/jsm/controls/TransformControls.js';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { OBJLoader } from 'three/examples/jsm/loaders/OBJLoader.js';
+import { App } from '@capacitor/app';
+import { Capacitor } from '@capacitor/core';
 import * as db from './db.js';
+import { MeshoptDecoder } from 'meshoptimizer';
+import { EASES, bezier, sample, setKey, removeKey } from './anim.js';
+import { FX, createFx } from './fx.js';
+import { meshes, countTris, simplify, restore } from './mesh.js';
+import { encode, deliver } from './export.js';
+import { icon } from './icons.js';
 
 const $ = id => document.getElementById(id);
 const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+const h = (tag, props = {}, ...kids) => { const e = Object.assign(document.createElement(tag), props); e.append(...kids.flat().filter(k => k != null && k !== false)); return e; };
+const btn = (label, fn, cls = '', ic) => { const b = h('button', { className: cls, onclick: fn }); if (ic) b.innerHTML = icon(ic); if (label) b.append(h('span', {}, label)); return b; };
+const prefs = { fps: 30, aspect: '16:9', quality: 1.5, autosave: true, grid: true, theme: 'light' };
+try { Object.assign(prefs, JSON.parse(localStorage.prefs || '{}')); } catch {}
+const savePrefs = () => { try { localStorage.prefs = JSON.stringify(prefs); } catch {} document.body.dataset.theme = prefs.theme; };
+const clone = o => JSON.parse(JSON.stringify(o));
 
-// ---------- viewport ----------
+// ---------- dialogs ----------
+function sheet(title, ...body) {
+  const close = () => back.remove();
+  const back = h('div', { className: 'modal', onclick: e => { if (e.target === back && !back.dataset.lock) close(); } },
+    h('div', { className: 'dialog' }, h('div', { className: 'grab' }), h('h3', {}, title), ...body));
+  document.body.append(back);
+  return { close, el: back };
+}
+const menu = (title, items) => { const m = sheet(title, items.map(([label, fn]) => btn(label, () => { m.close(); fn(); }, 'wide'))); };
+const field = (label, input) => h('label', { className: 'field' }, h('span', {}, label), input);
+const choose = (values, value, onchange) => {
+  const s = h('select', { onchange: () => onchange?.(s.value) }, values.map(v => h('option', { value: v }, String(v))));
+  s.value = value;
+  return s;
+};
+
+// ---------- three ----------
 const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
-renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
-$('view').append(renderer.domElement);
+renderer.shadowMap.enabled = true;
+$('stage').append(renderer.domElement);
+const canvas = renderer.domElement;
 const scene = new THREE.Scene();
-scene.background = new THREE.Color(0x141726);
-const camera = new THREE.PerspectiveCamera(45, 1, 0.01, 2000);
-const grid = new THREE.GridHelper(20, 20, 0x4a6cff, 0x2a2f48);
-const sun = new THREE.DirectionalLight(0xffffff, 2);
-sun.position.set(3, 6, 4);
-scene.add(grid, sun, new THREE.HemisphereLight(0xffffff, 0x333355, 1.5));
-const orbit = new OrbitControls(camera, renderer.domElement);
-const gizmo = new TransformControls(camera, renderer.domElement);
-gizmo.setSize(1.2);
-const helper = gizmo.getHelper();
-scene.add(helper);
-gizmo.addEventListener('dragging-changed', e => { orbit.enabled = !e.value; if (!e.value) changed(); });
+const view = new THREE.PerspectiveCamera(45, 1, 0.05, 2000);
+const shot = new THREE.PerspectiveCamera(45, 16 / 9, 0.05, 2000);
+const shotHelper = new THREE.CameraHelper(shot);
+const grid = new THREE.GridHelper(20, 20, 0x3a8dff, 0x34343c);
+const sun = new THREE.DirectionalLight();
+sun.position.set(3, 7, 4);
+sun.castShadow = true;
+Object.assign(sun.shadow.camera, { left: -8, right: 8, top: 8, bottom: -8 });
+const ambient = new THREE.HemisphereLight(0xffffff, 0x444455);
+const sunGuide = new THREE.DirectionalLightHelper(sun, 0.6);
+const ground = new THREE.Mesh(new THREE.PlaneGeometry(40, 40).rotateX(-Math.PI / 2), new THREE.ShadowMaterial({ opacity: 0.35 }));
+ground.receiveShadow = true;
+const boneDots = new THREE.Points(new THREE.BufferGeometry(), new THREE.PointsMaterial({ size: 9, sizeAttenuation: false, vertexColors: true, depthTest: false, transparent: true }));
+boneDots.renderOrder = 10; boneDots.frustumCulled = false;
+const outline = new THREE.BoxHelper(ground, 0x22d3ee);
+const orbit = new OrbitControls(view, canvas);
+const gizmo = new TransformControls(view, canvas);
+const gizmoHelper = gizmo.getHelper();
+scene.add(grid, sun, ambient, ground, shot, shotHelper, sunGuide, boneDots, outline, gizmoHelper);
+const fx = createFx(renderer);
 
-let project = null;   // metadata of the open project
-let models = [];      // { id, name, files, object }
-let selected = null;
-let dirty = false, timer = 0, queue = Promise.resolve();
+// ---------- state ----------
+let P = null;          // open project: meta
+let S = null;          // editable settings: fps, duration, aspect, tracks, fx, light
+let items = [];        // objects in the scene
+let registry = new Map();  // every item loaded this session, so undo can bring one back
+let sel = null;        // 'cam' | item id | null
+let bone = -1;
+let tool = '', tab = 'Transform', frame = 0, playing = false, camView = false, dirty = false, busy = false;
+let undo = [], redo = [], last = '', timer = 0, saving = Promise.resolve(), zoom = 4, scroll = 0, picked = null, clipboard = null;
+const expanded = new Set();
 
-const draw = () => renderer.render(scene, camera);
-function frame() {
-  if (!project) return;
-  const { clientWidth: w, clientHeight: h } = $('view');
-  const size = renderer.getSize(new THREE.Vector2());
-  if (w && h && (size.x !== w || size.y !== h)) {
-    renderer.setSize(w, h);
-    camera.aspect = w / h;
-    camera.updateProjectionMatrix();
+const item = () => items.find(i => i.id === sel);
+const end = () => Math.max(1, Math.round(S.duration * S.fps));
+const aspect = () => { const [a, b] = S.aspect.split(':').map(Number); return a / b || 16 / 9; };
+
+// ---------- channels: every animatable value ----------
+function channel(ch) {
+  const [kind, id, a, b] = ch.split('|');
+  const vec = (o, p) => ({ get: () => o[p].toArray().slice(0, p === 'quaternion' ? 4 : 3), set: v => o[p].fromArray(v) });
+  if (kind === 'cam') {
+    if (id === 'fov') return { get: () => [shot.fov], set: v => { shot.fov = v[0]; shot.updateProjectionMatrix(); } };
+    return vec(shot, id);
   }
-  draw();
-  requestAnimationFrame(frame);
+  if (kind === 'fx') {
+    const s = S.fx[id];
+    return s && { get: () => [s[a]], set: v => { s[a] = v[0]; } };
+  }
+  const it = items.find(i => i.id === id);
+  if (!it) return null;
+  if (kind === 'b') return it.bones[a] && vec(it.bones[a], b);
+  if (a === 'visible') return { step: true, get: () => [+it.object.visible], set: v => { it.object.visible = !!v[0]; } };
+  return vec(it.object, a);
+}
+function evaluate(f) {
+  for (const [ch, keys] of Object.entries(S.tracks)) { const c = channel(ch); if (c) c.set(sample(keys, f, c.step)); }
+  for (const it of items) {
+    if (it.mixer && it.clip >= 0) it.mixer.setTime((f / S.fps) % (it.object.userData.clips[it.clip].duration || 1));
+  }
+  // Keys override the file's own clip.
+  if (items.some(i => i.clip >= 0)) for (const [ch, keys] of Object.entries(S.tracks)) if (ch.startsWith('b|')) channel(ch)?.set(sample(keys, f));
+  items.forEach(i => { if (i.billboard) i.object.quaternion.copy(shot.quaternion); });
+}
+// After a manual edit: properties that are already animated get a key at the playhead.
+function edited(chs) {
+  for (const ch of chs) if (S.tracks[ch]) setKey(S.tracks, ch, frame, channel(ch).get());
+  commit();
+}
+const targetChannels = () => {
+  if (sel === 'cam') return ['cam|position', 'cam|quaternion', 'cam|fov'];
+  const it = item();
+  if (!it) return [];
+  if (tool === 'pose' && bone >= 0) return ['position', 'quaternion', 'scale'].map(p => `b|${it.id}|${bone}|${p}`);
+  return ['position', 'quaternion', 'scale', 'visible'].map(p => `m|${it.id}|${p}`);
+};
+const keyed = chs => chs.length && chs.every(ch => S.tracks[ch]?.some(k => k.f === frame));
+function toggleKey(chs = targetChannels()) {
+  if (!chs.length) return alert('Select a model, bone, camera or effect first.');
+  const has = keyed(chs);
+  for (const ch of chs) { if (has) removeKey(S.tracks, ch, frame); else setKey(S.tracks, ch, frame, channel(ch).get()); }
+  if (!has) picked = { chs, f: frame };
+  commit(); refresh();
 }
 
-// ---------- model import ----------
-// files: [{name, blob}] — the originals are stored untouched, so textures, materials and rigs survive.
+// ---------- history and saving ----------
+function snapshot() {
+  return clone({
+    ...S,
+    items: items.map(it => ({
+      id: it.id, type: it.type, name: it.name, billboard: it.billboard, overlay: it.overlay, clip: it.clip, preview: it.preview,
+      position: it.object.position.toArray(), quaternion: it.object.quaternion.toArray(), scale: it.object.scale.toArray(), visible: it.object.visible,
+      opacity: it.opacity, tint: it.tint,
+      bones: it.bones.map(b => [b.position.toArray(), b.quaternion.toArray(), b.scale.toArray()])
+    })),
+    shot: { position: shot.position.toArray(), quaternion: shot.quaternion.toArray(), fov: shot.fov }
+  });
+}
+function apply(data) {
+  const { items: list, shot: c, ...settings } = clone(data);
+  S = settings;
+  items.forEach(i => i.object.removeFromParent());
+  items = list.map(d => {
+    const it = registry.get(d.id);
+    Object.assign(it, { name: d.name, billboard: d.billboard, overlay: d.overlay, clip: d.clip, opacity: d.opacity, tint: d.tint });
+    (it.overlay ? shot : scene).add(it.object);
+    it.object.position.fromArray(d.position); it.object.quaternion.fromArray(d.quaternion); it.object.scale.fromArray(d.scale);
+    it.object.visible = d.visible;
+    d.bones.forEach(([p, q, s], i) => { const b = it.bones[i]; b?.position.fromArray(p); b?.quaternion.fromArray(q); b?.scale.fromArray(s); });
+    material(it);
+    return it;
+  });
+  shot.position.fromArray(c.position); shot.quaternion.fromArray(c.quaternion); shot.fov = c.fov;
+  shot.aspect = aspect(); shot.updateProjectionMatrix();
+  environment();
+}
+function commit() {
+  const now = JSON.stringify(snapshot());
+  if (now === last) return;
+  undo.push(last); if (undo.length > 60) undo.shift();
+  redo = []; last = now;
+  touch();
+}
+function step(from, to) {
+  if (!from.length) return;
+  to.push(last); last = from.pop();
+  apply(JSON.parse(last));
+  if (!items.some(i => i.id === sel) && sel !== 'cam') sel = null;
+  bone = -1;
+  fx.reset(); touch(); refresh();
+}
+function status(text) { $('status').textContent = text; }
+function touch() {
+  dirty = true;
+  status(prefs.autosave ? 'Saving…' : 'Unsaved');
+  clearTimeout(timer);
+  if (prefs.autosave) timer = setTimeout(save, 1200);
+}
+function save() {
+  clearTimeout(timer);
+  if (!P || busy) return saving;
+  const meta = P, state = snapshot();
+  const assets = items.map(i => ({ id: i.id, files: i.files }));
+  meta.thumb = thumbnail() || meta.thumb;
+  Object.assign(meta, { modified: Date.now(), duration: S.duration, fps: S.fps, aspect: S.aspect, count: items.length });
+  dirty = false;
+  saving = saving.then(() => db.save(meta, { state, assets })).then(
+    () => { if (!dirty) status('Saved'); checkStorage(); },
+    e => { dirty = true; status('Save failed'); alert('Save failed. Your device may be out of storage. ' + (e?.message || '')); });
+  return saving;
+}
+
+// ---------- loading ----------
+const isModel = n => /\.(glb|gltf|obj)$/i.test(n);
+const isImage = n => /\.(png|jpe?g|webp|gif)$/i.test(n);
 async function parse(files) {
-  const main = files.find(f => /\.(glb|gltf|obj)$/i.test(f.name));
-  if (!main) throw new Error('Choose a .glb, .gltf or .obj file');
+  const main = files[0];
   const urls = new Map(files.map(f => [f.name.toLowerCase(), URL.createObjectURL(f.blob)]));
   const manager = new THREE.LoadingManager();
   manager.setURLModifier(u => urls.get(decodeURIComponent(u.split('/').pop()).toLowerCase()) || u);
   try {
-    if (/\.obj$/i.test(main.name)) return new OBJLoader(manager).parse(await main.blob.text());
-    const gltf = await new GLTFLoader(manager).parseAsync(await main.blob.arrayBuffer(), '');
-    gltf.scene.animations = gltf.animations;
-    return gltf.scene;
+    if (/\.obj$/i.test(main.name)) return { content: new OBJLoader(manager).parse(await main.blob.text()), clips: [] };
+    const g = await new GLTFLoader(manager).setMeshoptDecoder(MeshoptDecoder).parseAsync(await main.blob.arrayBuffer(), '');
+    return { content: g.scene, clips: g.animations };
   } finally {
     setTimeout(() => urls.forEach(u => URL.revokeObjectURL(u)), 30000);
   }
 }
-
-// Wrap the model so that user transforms never overwrite the file's own root transform.
-function wrap(content, normalise) {
+async function create(id, type, files, name) {
   const object = new THREE.Group();
-  const inner = new THREE.Group();
-  inner.add(content);
-  object.add(inner);
-  const box = new THREE.Box3().setFromObject(content);
-  const size = box.getSize(new THREE.Vector3());
-  const k = 2 / (Math.max(size.x, size.y, size.z) || 1);
-  const c = box.getCenter(new THREE.Vector3());
-  inner.scale.setScalar(k);
-  inner.position.set(-c.x * k, -box.min.y * k, -c.z * k);
-  return object;
+  const it = { id, type, name, files, object, bones: [], rest: [], clip: -1, opacity: 1, tint: '#ffffff', billboard: false, overlay: false, preview: 0 };
+  if (type === 'image') {
+    const bmp = await createImageBitmap(files[0].blob, { imageOrientation: 'flipY' });
+    const map = new THREE.Texture(bmp); map.flipY = false; map.colorSpace = THREE.SRGBColorSpace; map.needsUpdate = true;
+    const w = 2 * Math.min(1, bmp.width / bmp.height), hh = w * bmp.height / bmp.width;
+    object.add(new THREE.Mesh(new THREE.PlaneGeometry(w, hh), new THREE.MeshBasicMaterial({ map, transparent: true, alphaTest: 0.01, side: THREE.DoubleSide })));
+    object.position.y = hh / 2;
+  } else {
+    const { content, clips } = await parse(files);
+    const inner = new THREE.Group(); inner.add(content); object.add(inner);
+    const box = new THREE.Box3().setFromObject(content), size = box.getSize(new THREE.Vector3()), c = box.getCenter(new THREE.Vector3());
+    const k = 2 / (Math.max(size.x, size.y, size.z) || 1);
+    inner.scale.setScalar(k); inner.position.set(-c.x * k, -box.min.y * k, -c.z * k);
+    content.traverse(o => { if (o.isBone) it.bones.push(o); });
+    it.rest = it.bones.map(b => [b.position.clone(), b.quaternion.clone(), b.scale.clone()]);
+    object.userData.clips = clips;
+    if (clips.length) it.mixer = new THREE.AnimationMixer(content);
+    // Bone poses move vertices outside the rest bounds, so do not cull skinned meshes.
+    meshes(object).forEach(m => { m.castShadow = true; if (m.isSkinnedMesh) m.frustumCulled = false; });
+  }
+  meshes(object).forEach(m => [m.material].flat().forEach(mat => { mat.userData.base = { color: mat.color?.clone(), opacity: mat.opacity, transparent: mat.transparent }; }));
+  object.userData.item = id;
+  registry.set(id, it);
+  return it;
 }
-
+function material(it) {
+  meshes(it.object).forEach(m => [m.material].flat().forEach(mat => {
+    const base = mat.userData.base;
+    if (!base) return;
+    if (base.color) mat.color.copy(base.color).multiply(new THREE.Color(it.tint));
+    mat.opacity = base.opacity * it.opacity;
+    const see = base.transparent || it.opacity < 1;
+    if (mat.transparent !== see) { mat.transparent = see; mat.needsUpdate = true; }
+    if (it.overlay) mat.depthTest = false;
+    m.renderOrder = it.overlay ? 5 : 0;
+  }));
+}
+function add(it) {
+  items.push(it); scene.add(it.object);
+  sel = it.id; bone = -1;
+}
 async function importFiles(list) {
   const files = [...list].map(f => ({ name: f.name, blob: f }));
-  const mains = files.filter(f => /\.(glb|gltf|obj)$/i.test(f.name));
-  if (!mains.length) return alert('Choose a .glb, .gltf or .obj file. For .gltf, select its .bin and textures at the same time.');
+  const mains = files.filter(f => isModel(f.name));
+  const images = mains.length ? [] : files.filter(f => isImage(f.name));
+  if (!mains.length && !images.length) return alert('Choose GLB, GLTF, OBJ or image files. For GLTF, select its .bin and textures together.');
   const extras = files.filter(f => !mains.includes(f));
-  const target = project;
-  for (const main of mains) {
-    $('status').textContent = 'Importing…';
+  const project = P;
+  status('Importing…');
+  for (const main of [...mains, ...images]) {
     try {
-      const own = [main, ...extras];
-      const object = wrap(await parse(own));
-      if (project !== target) return;
-      const m = { id: uid(), name: main.name.replace(/\.\w+$/, ''), files: own, object };
-      models.push(m);
-      scene.add(object);
-      select(m);
-      changed();
-    } catch (e) {
-      alert(`Could not import ${main.name}: ${e.message}`);
-      $('status').textContent = '';
-    }
+      const type = isModel(main.name) ? 'model' : 'image';
+      const it = await create(uid(), type, type === 'model' ? [main, ...extras] : [main], main.name.replace(/\.\w+$/, ''));
+      if (P !== project) return;
+      add(it);
+    } catch (e) { alert(`Could not import ${main.name}: ${e.message}`); }
+  }
+  commit(); refresh(); status(dirty ? 'Saving…' : 'Saved');
+}
+async function duplicate() {
+  const src = item();
+  if (!src) return;
+  const project = P;
+  const it = await create(uid(), src.type, src.files, src.name + ' copy');
+  if (P !== project) return;
+  Object.assign(it, { billboard: src.billboard, overlay: src.overlay, opacity: src.opacity, tint: src.tint, clip: src.clip });
+  add(it);
+  if (src.overlay) shot.add(it.object);
+  for (const p of ['position', 'quaternion', 'scale']) it.object[p].copy(src.object[p]);
+  it.object.position.x += 0.7;
+  src.bones.forEach((b, i) => { for (const p of ['position', 'quaternion', 'scale']) it.bones[i][p].copy(b[p]); });
+  material(it); commit(); refresh();
+}
+
+// ---------- environment ----------
+let bgTexture = null, bgBlob = null;
+function environment() {
+  const l = S.light;
+  sun.intensity = l.main; sun.color.set(l.color); ambient.intensity = l.ambient; sun.castShadow = ground.visible = l.shadows;
+  if (S.backdrop && bgTexture) scene.background = bgTexture;
+  else scene.background = new THREE.Color(S.bg);
+  sunGuide.update();
+}
+async function backdrop(blob) {
+  const bmp = await createImageBitmap(blob, { imageOrientation: 'flipY' });
+  bgTexture?.dispose();
+  bgTexture = new THREE.Texture(bmp); bgTexture.flipY = false; bgTexture.colorSpace = THREE.SRGBColorSpace; bgTexture.needsUpdate = true;
+  bgBlob = blob;
+}
+
+// ---------- drawing ----------
+let sized = '';
+function layout() {
+  const box = $('view'), w = box.clientWidth, hh = box.clientHeight;
+  if (!w || !hh) return;
+  let cw = w, ch = hh;
+  if (camView) { const a = aspect(); if (w / hh > a) cw = Math.round(hh * a); else ch = Math.round(w / a); }
+  const key = `${cw},${ch},${prefs.quality}`;
+  if (key === sized) return;
+  sized = key;
+  renderer.setPixelRatio(Math.min(devicePixelRatio, prefs.quality));
+  renderer.setSize(cw, ch);
+  view.aspect = cw / ch; view.updateProjectionMatrix();
+}
+function helpers(show) {
+  const edit = show && !camView;
+  grid.visible = show && prefs.grid;
+  shotHelper.visible = edit;
+  sunGuide.visible = edit && prefs.grid;
+  gizmoHelper.visible = show && !playing && !!gizmo.object;
+  const it = item();
+  outline.visible = show && !playing && !!it && tool !== 'pose' && it.object.visible;
+  if (outline.visible) outline.setFromObject(it.object);
+  boneDots.visible = show && !playing && tool === 'pose' && !!it?.bones.length;
+  if (boneDots.visible) {
+    const pos = [], col = [], v = new THREE.Vector3();
+    it.bones.forEach((b, i) => { pos.push(...b.getWorldPosition(v).toArray()); col.push(...(i === bone ? [1, 0.8, 0] : [0.1, 0.8, 0.95])); });
+    boneDots.geometry.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+    boneDots.geometry.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
   }
 }
-
-function select(m) {
-  selected = m;
-  if (m && m.object.visible) gizmo.attach(m.object); else gizmo.detach();
-  $('models').replaceChildren(...models.map(x => {
-    const b = document.createElement('button');
-    b.textContent = x.name + (x.object.visible ? '' : ' (hidden)');
-    b.className = x === selected ? 'on' : '';
-    b.onclick = () => select(x);
-    return b;
-  }));
-  $('warn').hidden = models.length <= 5;
+function render(clean) {
+  helpers(!clean);
+  scene.updateMatrixWorld();
+  shotHelper.update();
+  fx.render(scene, camView || clean ? shot : view, S.fx, frame / S.fps);
+}
+function thumbnail() {
+  if (!canvas.width || !canvas.height) return '';
+  helpers(false); scene.updateMatrixWorld();
+  fx.render(scene, camView ? shot : view, S.fx, frame / S.fps);
+  const t = h('canvas', { width: 320, height: 240 }), k = Math.max(320 / canvas.width, 240 / canvas.height);
+  t.getContext('2d').drawImage(canvas, (320 - canvas.width * k) / 2, (240 - canvas.height * k) / 2, canvas.width * k, canvas.height * k);
+  return t.toDataURL('image/jpeg', 0.7);
+}
+let startAt = 0, startFrame = 0;
+function loop(now) {
+  if (!P) return;
+  requestAnimationFrame(loop);
+  if (busy) return;
+  if (playing) {
+    const f = (startFrame + Math.floor((now - startAt) / 1000 * S.fps)) % (end() + 1);
+    if (f !== frame) { frame = f; evaluate(frame); drawTimeline(); }
+  }
+  layout();
+  items.forEach(i => { if (i.billboard) i.object.quaternion.copy(camView ? shot.quaternion : view.quaternion); });
+  render(false);
+}
+function play(on = !playing) {
+  playing = on;
+  startAt = performance.now(); startFrame = frame >= end() ? 0 : frame;
+  fx.reset();
+  $('play').innerHTML = icon(on ? 'pause' : 'play');
+  if (!on) { drawTimeline(); panel(); }
+}
+function seek(f) {
+  frame = Math.max(0, Math.min(end(), Math.round(f)));
+  if (playing) play(false);
+  fx.reset(); evaluate(frame); drawTimeline();
 }
 
-// ---------- saving ----------
-function changed() {
-  dirty = true;
-  $('status').textContent = 'Unsaved';
-  clearTimeout(timer);
-  timer = setTimeout(save, 1500);
-}
-
-function snapshot() {
-  return {
-    camera: { position: camera.position.toArray(), target: orbit.target.toArray() },
-    models: models.map(m => ({
-      id: m.id, name: m.name, files: m.files, visible: m.object.visible,
-      position: m.object.position.toArray(), rotation: m.object.quaternion.toArray(), scale: m.object.scale.toArray()
-    }))
+// ---------- timeline ----------
+const tl = $('timeline'), LABEL = 104, ROW = 28, RULER = 24;
+const COLORS = { m: '#3a8dff', b: '#b07cff', cam: '#ffb020', fx: '#2fd39a' };
+let rows = [], vscroll = 0;
+function buildRows() {
+  const all = Object.keys(S.tracks);
+  rows = [];
+  const group = (id, name, chs, subs) => {
+    rows.push({ id, name, chs, group: true });
+    if (expanded.has(id)) for (const [n, c] of subs) rows.push({ id, name: '  ' + n, chs: c });
   };
-}
-
-function save() {
-  clearTimeout(timer);
-  if (!project) return queue;
-  const meta = project, data = snapshot();
-  draw();
-  const thumb = document.createElement('canvas');
-  thumb.width = 320; thumb.height = 240;
-  const src = renderer.domElement;
-  if (src.width && src.height) {
-    const k = Math.max(320 / src.width, 240 / src.height);
-    thumb.getContext('2d').drawImage(src, (320 - src.width * k) / 2, (240 - src.height * k) / 2, src.width * k, src.height * k);
-    meta.thumb = thumb.toDataURL('image/jpeg', 0.7);
+  const subs = prefix => all.filter(c => c.startsWith(prefix)).map(c => [c.slice(prefix.length), [c]]);
+  for (const it of items) {
+    const own = all.filter(c => c.startsWith(`m|${it.id}|`) || c.startsWith(`b|${it.id}|`));
+    const children = subs(`m|${it.id}|`).map(([n, c]) => [n === 'quaternion' ? 'rotation' : n, c]);
+    it.bones.forEach((b, i) => {
+      const chs = all.filter(c => c.startsWith(`b|${it.id}|${i}|`));
+      if (chs.length || (sel === it.id && bone === i)) children.push([b.name || 'bone ' + i, chs]);
+    });
+    group(it.id, (it.type === 'image' ? '▣ ' : '◆ ') + it.name, own, children);
   }
-  meta.modified = Date.now();
-  dirty = false;
-  queue = queue.then(() => db.save(meta, data)).then(
-    () => { if (!dirty) $('status').textContent = 'Saved'; },
-    e => { dirty = true; $('status').textContent = 'Save failed'; alert('Save failed. Your device may be out of storage. ' + (e?.message || '')); }
-  );
-  return queue;
+  group('cam', '● Camera', all.filter(c => c.startsWith('cam|')), [['position', ['cam|position']], ['rotation', ['cam|quaternion']], ['zoom / FOV', ['cam|fov']]]);
+  for (const n of Object.keys(S.fx)) {
+    const chs = all.filter(c => c.startsWith(`fx|${n}|`));
+    group('fx:' + n, '✦ ' + n, chs, subs(`fx|${n}|`));
+  }
 }
-
-// ---------- editor open / close ----------
-async function openProject(meta) {
-  const data = await db.load(meta.id);
-  const loaded = [];
-  try {
-    for (const s of data.models) {
-      const object = wrap(await parse(s.files));
-      object.position.fromArray(s.position);
-      object.quaternion.fromArray(s.rotation);
-      object.scale.fromArray(s.scale);
-      object.visible = s.visible;
-      loaded.push({ id: s.id, name: s.name, files: s.files, object });
+const fx2x = f => LABEL + 12 + f * zoom - scroll;
+const framesOf = chs => [...new Set(chs.flatMap(c => (S.tracks[c] || []).map(k => k.f)))];
+function drawTimeline() {
+  if (!P) return;
+  buildRows();
+  const d = devicePixelRatio, w = tl.clientWidth, hh = tl.clientHeight;
+  tl.width = w * d; tl.height = hh * d;
+  const g = tl.getContext('2d'); g.scale(d, d);
+  if (playing) { const x = fx2x(frame); if (x > w - 20 || x < LABEL) scroll = Math.max(0, frame * zoom - 20); }
+  g.font = '11px system-ui'; g.textBaseline = 'middle';
+  vscroll = Math.max(0, Math.min(vscroll, rows.length * ROW - (hh - RULER)));
+  rows.forEach((r, i) => {
+    const y = RULER + i * ROW - vscroll;
+    g.fillStyle = r.id === sel || r.id === 'fx:' + sel ? '#2b3040' : i % 2 ? '#1c1c21' : '#202026';
+    g.fillRect(0, y, w, ROW - 1);
+    const color = COLORS[r.id === 'cam' ? 'cam' : r.id.startsWith('fx:') ? 'fx' : r.chs[0]?.startsWith('b|') && !r.group ? 'b' : 'm'];
+    for (const f of framesOf(r.chs)) {
+      const x = fx2x(f);
+      if (x < LABEL) continue;
+      const on = picked && picked.f === f && picked.chs.some(c => r.chs.includes(c));
+      g.save(); g.translate(x, y + ROW / 2); g.rotate(Math.PI / 4);
+      g.fillStyle = on ? '#fff' : color; g.fillRect(-5, -5, 10, 10); g.restore();
     }
-  } catch (e) {
-    return alert('This project could not be opened. It has not been changed. ' + e.message);
+    g.fillStyle = '#26262d'; g.fillRect(0, y, LABEL, ROW - 1);
+    g.fillStyle = color; g.fillRect(0, y, 3, ROW - 1);
+    g.fillStyle = '#ddd';
+    g.fillText(((r.group ? (expanded.has(r.id) ? '▾ ' : '▸ ') : '') + r.name).slice(0, 17), 6, y + ROW / 2);
+  });
+  g.fillStyle = '#18181c'; g.fillRect(0, 0, w, RULER);
+  const every = zoom * S.fps > 60 ? 1 : zoom * S.fps > 20 ? 5 : 10;
+  g.fillStyle = '#8b8b95';
+  for (let s = 0; s <= S.duration; s++) {
+    const x = fx2x(s * S.fps);
+    if (x < LABEL) continue;
+    g.fillRect(x, 17, 1, 7);
+    if (s % every === 0) g.fillText(s + 's', x + 2, 9);
   }
-  project = meta;
-  models = loaded;
-  models.forEach(m => scene.add(m.object));
-  camera.position.fromArray(data.camera.position);
-  orbit.target.fromArray(data.camera.target);
-  orbit.update();
-  $('title').textContent = meta.name;
-  $('status').textContent = 'Saved';
-  $('home').hidden = true;
-  $('editor').hidden = false;
-  setMode('translate');
-  select(null);
-  frame();
+  const x = fx2x(frame);
+  if (x >= LABEL) { g.fillStyle = '#fff'; g.fillRect(x - 1, 0, 2, hh); g.fillRect(x - 5, 0, 10, 6); }
+  const t = f => `${String(Math.floor(f / S.fps / 60)).padStart(2, '0')}:${String(Math.floor(f / S.fps) % 60).padStart(2, '0')}.${String(f % S.fps).padStart(2, '0')}`;
+  $('time').textContent = `${t(frame)} / ${t(end())}`;
+  $('key').classList.toggle('on', !!keyed(targetChannels()));
+}
+const touches = new Map();
+let drag = null;
+tl.onpointerdown = e => {
+  tl.setPointerCapture(e.pointerId);
+  const x = e.offsetX, y = e.offsetY;
+  touches.set(e.pointerId, x);
+  if (touches.size === 2) { const [a, b] = [...touches.values()]; drag = { pinch: Math.abs(a - b) || 1, zoom }; return; }
+  const row = y > RULER ? rows[Math.floor((y - RULER + vscroll) / ROW)] : null;
+  drag = { x, y, row, moved: false, mode: 'scrub', scroll, vscroll };
+  if (row && x < LABEL) drag.mode = 'label';
+  else if (row) {
+    const f = framesOf(row.chs).find(f => Math.abs(fx2x(f) - x) < 10);
+    if (f !== undefined) { drag.mode = 'key'; picked = { chs: row.chs.filter(c => S.tracks[c]?.some(k => k.f === f)), f }; seek(f); }
+    else drag.mode = 'pan';
+    const long = drag;
+    if (f !== undefined) drag.hold = setTimeout(() => { if (drag === long && !long.moved) { drag = null; keyMenu(); } }, 550);
+  } else seek((x - LABEL - 12 + scroll) / zoom);
+};
+tl.onpointermove = e => {
+  if (!touches.has(e.pointerId) || !drag) return;
+  touches.set(e.pointerId, e.offsetX);
+  if (drag.pinch) {
+    if (touches.size === 2) { const [a, b] = [...touches.values()]; zoom = Math.max(0.5, Math.min(30, drag.zoom * Math.abs(a - b) / drag.pinch)); drawTimeline(); }
+    return;
+  }
+  const dx = e.offsetX - drag.x, dy = e.offsetY - drag.y;
+  if (Math.hypot(dx, dy) > 6) { drag.moved = true; clearTimeout(drag.hold); }
+  if (!drag.moved) return;
+  const at = (e.offsetX - LABEL - 12 + scroll) / zoom;
+  if (drag.mode === 'scrub') seek(at);
+  else if (drag.mode === 'key') moveKey(Math.max(0, Math.min(end(), Math.round(at))));
+  else { scroll = Math.max(0, drag.scroll - dx); vscroll = drag.vscroll - dy; drawTimeline(); }
+};
+tl.onpointerup = tl.onpointercancel = e => {
+  touches.delete(e.pointerId);
+  if (!drag) return;
+  clearTimeout(drag.hold);
+  const { row, moved, mode } = drag;
+  drag = null;
+  if (mode === 'key' && moved) commit();
+  if (row && !moved && mode === 'label') {
+    if (row.group) expanded.has(row.id) ? expanded.delete(row.id) : expanded.add(row.id);
+    if (row.id === 'cam') { sel = 'cam'; tool = 'camera'; }
+    else if (row.id.startsWith('fx:')) { sel = row.id.slice(3); tool = 'effects'; }
+    else {
+      sel = row.id; tool = 'object';
+      const m = row.chs[0]?.match(/^b\|[^|]+\|(\d+)/);
+      if (m && !row.group) { bone = +m[1]; tool = 'pose'; }
+    }
+    refresh();
+  } else if (row && !moved && mode === 'pan') seek((e.offsetX - LABEL - 12 + scroll) / zoom);
+};
+// Moves the picked keys, refusing to overwrite other keys.
+function moveKey(to) {
+  if (!picked || to === picked.f) return;
+  if (picked.chs.some(c => S.tracks[c].some(k => k.f === to))) return;
+  for (const c of picked.chs) { S.tracks[c].find(k => k.f === picked.f).f = to; S.tracks[c].sort((a, b) => a.f - b.f); }
+  picked.f = to;
+  seek(to);
+}
+function copyKeys() {
+  if (!picked) return alert('Tap a keyframe first.');
+  clipboard = picked.chs.map(c => [c, clone(S.tracks[c].find(k => k.f === picked.f))]);
+}
+function pasteKeys() {
+  if (!clipboard) return alert('Nothing copied yet.');
+  for (const [c, key] of clipboard) {
+    if (!channel(c)) continue;
+    removeKey(S.tracks, c, frame);
+    setKey(S.tracks, c, frame, [...key.v]);
+    Object.assign(S.tracks[c].find(k => k.f === frame), { e: key.e, b: key.b });
+  }
+  evaluate(frame); commit(); refresh();
+}
+function keyMenu() {
+  menu('Keyframe', [
+    ['Edit graph', graph], ['Copy', copyKeys], ['Paste at playhead', pasteKeys],
+    ['Delete', () => { picked.chs.forEach(c => removeKey(S.tracks, c, picked.f)); picked = null; commit(); refresh(); }]
+  ]);
 }
 
-async function close() {
-  if (dirty) await save(); else await queue;
+// ---------- graph editor ----------
+function graph(chs) {
+  if (!Array.isArray(chs)) chs = picked?.chs || targetChannels();
+  // Use the segment containing the playhead (or the last one).
+  const segs = chs.map(c => {
+    const k = S.tracks[c];
+    if (!k || k.length < 2) return null;
+    let i = k.findLastIndex(x => x.f <= frame);
+    i = Math.max(0, Math.min(i, k.length - 2));
+    return [k[i], k[i + 1]];
+  }).filter(Boolean);
+  if (!segs.length) return alert('Add two keyframes at different times first, then open the graph.');
+  const first = segs[0][0];
+  let pts = [...(first.b || EASES[first.e] || EASES.linear)], name = first.e || 'linear';
+  const c = h('canvas', { width: 300, height: 300, className: 'graph' }), g = c.getContext('2d');
+  const X = x => 30 + x * 240, Y = y => 230 - y * 160;
+  const draw = () => {
+    g.clearRect(0, 0, 300, 300);
+    g.strokeStyle = '#3a3a44'; g.lineWidth = 1;
+    for (let i = 0; i <= 4; i++) { g.strokeRect(X(i / 4), Y(1), 0.1, 160); g.strokeRect(X(0), Y(i / 4), 240, 0.1); }
+    g.strokeStyle = '#22d3ee'; g.lineWidth = 3; g.beginPath(); g.moveTo(X(0), Y(0));
+    g.bezierCurveTo(X(pts[0]), Y(pts[1]), X(pts[2]), Y(pts[3]), X(1), Y(1)); g.stroke();
+    for (const [ax, ay, i] of [[0, 0, 0], [1, 1, 2]]) {
+      g.strokeStyle = '#aaa'; g.lineWidth = 1; g.beginPath(); g.moveTo(X(ax), Y(ay)); g.lineTo(X(pts[i]), Y(pts[i + 1])); g.stroke();
+      g.fillStyle = '#fff'; g.beginPath(); g.arc(X(pts[i]), Y(pts[i + 1]), 10, 0, 7); g.fill();
+      g.fillStyle = '#ffb020'; g.fillRect(X(ax) - 5, Y(ay) - 5, 10, 10);
+    }
+    g.fillStyle = '#999'; g.fillText(`frame ${first.f}`, X(0), 292); g.fillText(`frame ${segs[0][1].f}`, X(1) - 50, 292);
+    [...chips.children].forEach(b => b.classList.toggle('on', b.textContent === name));
+  };
+  const set = (e, b) => {
+    for (const [k] of segs) { k.e = e; k.b = b; }
+    name = e; evaluate(frame); commit(); draw();
+  };
+  const chips = h('div', { className: 'chips' }, Object.keys(EASES).map(n => btn(n, () => { pts = [...EASES[n]]; set(n, n === 'custom' ? [...pts] : undefined); })));
+  let handle = -1;
+  const at = e => { const r = c.getBoundingClientRect(); return [(e.clientX - r.left) * 300 / r.width, (e.clientY - r.top) * 300 / r.height]; };
+  c.onpointerdown = e => {
+    c.setPointerCapture(e.pointerId);
+    const [x, y] = at(e);
+    handle = Math.hypot(x - X(pts[0]), y - Y(pts[1])) < Math.hypot(x - X(pts[2]), y - Y(pts[3])) ? 0 : 2;
+  };
+  c.onpointermove = e => {
+    if (handle < 0) return;
+    const [x, y] = at(e);
+    pts[handle] = Math.max(0, Math.min(1, (x - 30) / 240));
+    pts[handle + 1] = Math.max(-0.4, Math.min(1.4, (230 - y) / 160));
+    name = 'custom'; draw();
+  };
+  c.onpointerup = () => { if (handle >= 0) set('custom', [...pts]); handle = -1; };
+  sheet('Graph editor', chips, c, btn('Reset to linear', () => { pts = [...EASES.linear]; set('linear'); }, 'wide'));
+  draw();
+}
+
+// ---------- panels ----------
+// A labelled slider + number box with its own keyframe diamond.
+function control(label, value, min, max, stepSize, write, chs) {
+  const range = h('input', { type: 'range', min, max, step: stepSize, value });
+  const num = h('input', { type: 'number', step: stepSize, value: +value.toFixed(3) });
+  const input = (from, to) => { const v = parseFloat(from.value); if (!Number.isFinite(v)) return; to.value = v; write(v); };
+  const done = () => { if (chs) edited(chs); else commit(); drawTimeline(); };
+  range.oninput = () => input(range, num); num.oninput = () => input(num, range);
+  range.onchange = num.onchange = done;
+  const diamond = chs && btn('', () => { toggleKey(chs); }, 'diamond' + (keyed(chs) ? ' on' : ''));
+  const graphButton = chs && btn('', () => graph(chs), 'mini', 'graph');
+  return h('div', { className: 'control' }, h('span', {}, label), range, num, diamond, graphButton);
+}
+function vectorControls(prefix, object) {
+  const out = [];
+  const euler = new THREE.Euler().setFromQuaternion(object.quaternion);
+  for (const [p, label, min, max, st] of [['position', 'Position', -10, 10, 0.01], ['quaternion', 'Rotation', -180, 180, 1], ['scale', 'Scale', 0.05, 5, 0.01]]) {
+    if (prefix === 'cam' && p === 'scale') continue;
+    const ch = prefix === 'cam' ? `cam|${p}` : `${prefix}|${p}`;
+    ['x', 'y', 'z'].forEach(axis => {
+      const rot = p === 'quaternion';
+      out.push(control(`${label} ${axis.toUpperCase()}`, rot ? THREE.MathUtils.radToDeg(euler[axis]) : object[p][axis], min, max, st, v => {
+        if (rot) { euler[axis] = THREE.MathUtils.degToRad(v); object.quaternion.setFromEuler(euler); } else object[p][axis] = v;
+      }, [ch]));
+    });
+  }
+  return out;
+}
+function boneTree(it) {
+  const box = h('div', { className: 'tree' });
+  const depth = b => { let n = 0; for (let p = b.parent; p; p = p.parent) if (p.isBone) n++; return n; };
+  const hidden = b => { for (let p = b.parent; p; p = p.parent) if (p.isBone && expanded.has('closed:' + p.uuid)) return true; return false; };
+  it.bones.forEach((b, i) => {
+    if (hidden(b)) return;
+    const kids = b.children.some(c => c.isBone), shut = expanded.has('closed:' + b.uuid);
+    const row = h('div', { className: i === bone ? 'on' : '' },
+      h('button', { className: 'mini', onclick: () => { shut ? expanded.delete('closed:' + b.uuid) : expanded.add('closed:' + b.uuid); panel(); } }, kids ? (shut ? '▸' : '▾') : '·'),
+      h('button', { onclick: () => { bone = i; refresh(); } }, b.name || 'bone ' + i));
+    row.style.paddingLeft = depth(b) * 10 + 'px';
+    box.append(row);
+  });
+  return box;
+}
+function resetBones(it, list) {
+  list.forEach(i => { const [p, q, s] = it.rest[i]; it.bones[i].position.copy(p); it.bones[i].quaternion.copy(q); it.bones[i].scale.copy(s); });
+  edited(list.flatMap(i => ['position', 'quaternion', 'scale'].map(p => `b|${it.id}|${i}|${p}`)));
+  refresh();
+}
+const pick = (accept, multiple, fn) => { const i = h('input', { type: 'file', accept, multiple }); i.id = 'picker'; i.hidden = true; $('picker')?.remove(); document.body.append(i); i.onchange = () => fn(i.files); i.click(); };
+
+const panels = {
+  import() {
+    const list = items.map(i => h('button', { className: 'row-item', onclick: () => { sel = i.id; tool = 'object'; refresh(); } },
+      h('b', {}, i.name),
+      h('small', {}, `${i.files[0].name.split('.').pop().toUpperCase()} · ${(i.files.reduce((n, f) => n + f.blob.size, 0) / 1e6).toFixed(2)} MB` + (i.type === 'model' ? ` · ${countTris(i.object, true).toLocaleString()} polygons` : ' · image'))));
+    return [h('div', { className: 'chips' },
+      btn('3D models', () => pick('', true, importFiles), 'accent'),
+      btn('Images', () => pick('image/*', true, importFiles), 'accent')),
+    h('p', { className: 'note' }, 'You can pick several files. For GLTF, pick its .bin and textures with it. Project assets:'), ...list];
+  },
+  object() {
+    const it = item();
+    const chooser = h('div', { className: 'chips' }, items.map(i => btn(i.name, () => { sel = i.id; bone = -1; refresh(); }, i.id === sel ? 'on' : '')));
+    if (!it) return [chooser, h('p', { className: 'note' }, items.length ? 'Tap a model to select it.' : 'Import a model first.')];
+    const tabs = h('div', { className: 'tabs' }, ['Transform', 'Animation', 'Materials', 'Effects', 'Properties'].map(t => btn(t, () => { tab = t; panel(); }, t === tab ? 'on' : '')));
+    const visibility = [`m|${it.id}|visible`];
+    const body = {
+      Transform: () => [modeChips(), ...vectorControls(`m|${it.id}`, it.object)],
+      Animation: () => {
+        const clips = it.object.userData.clips || [];
+        return [h('div', { className: 'chips' },
+          btn('Key all', () => toggleKey(['position', 'quaternion', 'scale'].map(p => `m|${it.id}|${p}`))),
+          btn('Graph', () => graph(['position', 'quaternion', 'scale'].map(p => `m|${it.id}|${p}`))),
+          btn('Copy key', copyKeys), btn('Paste key', pasteKeys)),
+        clips.length ? field('File animation', (() => {
+          const s = h('select', { onchange: () => { it.clip = +s.value; it.mixer.stopAllAction(); if (it.clip >= 0) it.mixer.clipAction(clips[it.clip]).play(); evaluate(frame); commit(); } },
+            h('option', { value: -1 }, 'Off'), clips.map((c, i) => h('option', { value: i }, c.name || 'Clip ' + (i + 1))));
+          s.value = it.clip; return s;
+        })()) : h('p', { className: 'note' }, 'This file has no built-in animation.')];
+      },
+      Materials: () => [
+        field('Tint', h('input', { type: 'color', value: it.tint, oninput: e => { it.tint = e.target.value; material(it); }, onchange: commit })),
+        control('Opacity', it.opacity, 0, 1, 0.01, v => { it.opacity = v; material(it); })],
+      Effects: () => [h('p', { className: 'note' }, 'Effects apply to the whole picture.'), btn('Open effects', () => { tool = 'effects'; refresh(); }, 'wide')],
+      Properties: () => [
+        h('div', { className: 'chips' },
+          btn('Rename', () => { const n = prompt('Name', it.name)?.trim(); if (n) { it.name = n; commit(); refresh(); } }),
+          btn('Duplicate', duplicate),
+          btn(it.object.visible ? 'Hide' : 'Show', () => { it.object.visible = !it.object.visible; edited(visibility); refresh(); }),
+          btn('Visibility key', () => toggleKey(visibility), keyed(visibility) ? 'on' : ''),
+          btn('UNRENDER', () => { tool = 'unrender'; refresh(); }),
+          btn('Delete', () => {
+            if (!confirm(`Delete "${it.name}" from the scene?`)) return;
+            it.object.removeFromParent(); items = items.filter(i => i !== it);
+            Object.keys(S.tracks).filter(c => c.split('|')[1] === it.id).forEach(c => delete S.tracks[c]);
+            sel = null; commit(); refresh();
+          }, 'danger')),
+        it.type === 'image' ? h('div', { className: 'chips' },
+          btn('Face camera', () => { it.billboard = !it.billboard; commit(); refresh(); }, it.billboard ? 'on' : ''),
+          btn('Screen overlay', () => {
+            it.overlay = !it.overlay; it.billboard = false;
+            (it.overlay ? shot : scene).add(it.object);
+            it.object.position.set(0, 0, it.overlay ? -3 : 0); it.object.quaternion.identity();
+            Object.keys(S.tracks).filter(c => c.startsWith(`m|${it.id}|`)).forEach(c => delete S.tracks[c]);
+            if (!it.overlay) meshes(it.object).forEach(m => { m.material.depthTest = true; });
+            material(it); commit(); refresh();
+          }, it.overlay ? 'on' : '')) : null]
+    }[tab]();
+    return [chooser, tabs, ...body];
+  },
+  pose() {
+    const it = item();
+    if (!it || !it.bones.length) {
+      const rigged = items.filter(i => i.bones.length);
+      return [h('p', { className: 'note' }, 'Bone animation needs a model with a compatible skeleton (a rigged GLB or GLTF).'), h('div', { className: 'chips' }, rigged.map(i => btn(i.name, () => { sel = i.id; bone = -1; refresh(); })))];
+    }
+    const b = it.bones[bone];
+    const chs = b && targetChannels();
+    return [h('div', { className: 'chips' },
+      modeChips(),
+      btn('Reset pose', () => resetBones(it, it.bones.map((_, i) => i)))),
+    boneTree(it),
+    ...(b ? [h('p', { className: 'note' }, `${b.name || 'bone ' + bone} · parent: ${b.parent?.isBone ? b.parent.name : 'none'}`),
+      h('div', { className: 'chips' }, btn(keyed(chs) ? 'Remove keyframe' : 'Add keyframe', () => toggleKey(chs), 'accent'), btn('Graph', () => graph(chs)), btn('Reset bone', () => resetBones(it, [bone]))),
+      ...vectorControls(`b|${it.id}|${bone}`, b)] : [h('p', { className: 'note' }, 'Tap a bone dot or pick one from the list.')])];
+  },
+  camera() {
+    sel = 'cam';
+    const lens = v => { shot.fov = v; shot.updateProjectionMatrix(); };
+    return [h('div', { className: 'chips' },
+      btn(camView ? 'Leave camera view' : 'Look through camera', () => { setCamView(!camView); panel(); }, 'accent'),
+      btn('Use current view', () => { shot.position.copy(view.position); shot.quaternion.copy(view.quaternion); edited(['cam|position', 'cam|quaternion']); refresh(); }),
+      btn('Key camera', () => toggleKey(['cam|position', 'cam|quaternion', 'cam|fov'])),
+      modeChips(false)),
+    control('Field of view', shot.fov, 10, 120, 1, lens, ['cam|fov']),
+    control('Focal length mm', shot.getFocalLength(), 10, 200, 1, v => shot.setFocalLength(v), ['cam|fov']),
+    control('Zoom (×)', Math.tan(22.5 * Math.PI / 180) / Math.tan(shot.fov * Math.PI / 360), 0.3, 4, 0.05, v => lens(2 * Math.atan(Math.tan(22.5 * Math.PI / 180) / Math.max(v, 0.1)) * 180 / Math.PI), ['cam|fov']),
+    ...vectorControls('cam', shot)];
+  },
+  effects() {
+    const browser = ['Camera', 'Visual', 'Color'].map(cat => h('div', { className: 'chips' }, h('small', {}, cat),
+      Object.entries(FX).filter(([, d]) => d.cat === cat).map(([n]) => btn(n, () => {
+        if (!S.fx[n]) { S.fx[n] = { on: true }; for (const [p, d] of Object.entries(FX[n].p)) S.fx[n][p] = d.v; commit(); }
+        sel = n; refresh();
+      }, 'fx' + (n === sel ? ' on' : S.fx[n] ? ' used' : ''), 'fx'))));
+    const s = S.fx[sel];
+    if (!s) return browser;
+    const name = sel;
+    return [...browser, h('div', { className: 'chips' }, h('b', {}, name),
+      btn(s.on ? 'Enabled' : 'Disabled', () => { s.on = !s.on; commit(); refresh(); }, s.on ? 'on' : ''),
+      btn('Remove', () => { delete S.fx[name]; Object.keys(S.tracks).filter(c => c.startsWith(`fx|${name}|`)).forEach(c => delete S.tracks[c]); sel = null; commit(); refresh(); }, 'danger')),
+    ...Object.entries(FX[name].p).map(([p, d]) => control(p, s[p], d.min, d.max, 0.01, v => { s[p] = v; }, [`fx|${name}|${p}`]))];
+  },
+  background() {
+    return [field('Background colour', h('input', { type: 'color', value: S.bg, oninput: e => { S.bg = e.target.value; environment(); }, onchange: commit })),
+      h('div', { className: 'chips' },
+        btn('Background image', () => pick('image/*', false, async f => { if (!f[0]) return; await backdrop(f[0]); S.backdrop = true; environment(); await db.putBackdrop(P.id, f[0]); commit(); }), 'accent'),
+        btn('Use colour only', () => { S.backdrop = false; environment(); commit(); }),
+        btn('Sky or backdrop plane', () => pick('image/*', false, async f => { await importFiles(f); const it = item(); if (it?.type === 'image') { it.object.scale.setScalar(6); it.object.position.set(0, 4, -8); commit(); } })))];
+  },
+  lighting() {
+    const l = S.light;
+    const set = k => v => { l[k] = v; environment(); };
+    const preset = (n, v) => btn(n, () => { Object.assign(l, v); environment(); commit(); panel(); });
+    return [h('div', { className: 'chips' },
+      preset('Studio', { main: 2, ambient: 1.5, color: '#ffffff' }), preset('Sunset', { main: 2.5, ambient: 0.7, color: '#ff9a52' }),
+      preset('Night', { main: 0.8, ambient: 0.35, color: '#7d9cff' }), preset('Flat', { main: 0.2, ambient: 3, color: '#ffffff' }),
+      btn('Shadows', () => { l.shadows = !l.shadows; environment(); commit(); panel(); }, l.shadows ? 'on' : '')),
+    control('Ambient', l.ambient, 0, 4, 0.05, set('ambient')), control('Main light', l.main, 0, 5, 0.05, set('main')),
+    field('Light colour', h('input', { type: 'color', value: l.color, oninput: e => { l.color = e.target.value; environment(); }, onchange: commit }))];
+  },
+  text() {
+    const input = h('input', { type: 'text', placeholder: 'Your text', maxLength: 60 });
+    const color = h('input', { type: 'color', value: '#ffffff' });
+    return [field('Text', input), field('Colour', color), btn('Add text', async () => {
+      const words = input.value.trim();
+      if (!words) return;
+      const c = h('canvas'), g = c.getContext('2d');
+      g.font = 'bold 100px system-ui';
+      c.width = Math.min(2048, Math.ceil(g.measureText(words).width) + 40); c.height = 140;
+      g.font = 'bold 100px system-ui'; g.textBaseline = 'middle'; g.fillStyle = color.value; g.fillText(words, 20, 74);
+      const blob = await new Promise(r => c.toBlob(r));
+      await importFiles([new File([blob], words.replace(/[^\w ]/g, '') + '.png', { type: 'image/png' })]);
+    }, 'wide accent')];
+  },
+  unrender() {
+    const it = item();
+    const models = items.filter(i => i.type === 'model');
+    const chooser = h('div', { className: 'chips' }, models.map(i => btn(i.name, () => { sel = i.id; panel(); }, i.id === sel ? 'on' : '')));
+    if (!it || it.type !== 'model') return [chooser, h('p', { className: 'note' }, models.length ? 'Pick a model to simplify.' : 'Import a model first.')];
+    const total = countTris(it.object, true), now = countTris(it.object);
+    let target = it.preview || Math.round(total / 4);
+    const apply = async t => { await simplify(it.object, t); it.preview = t < total ? t : 0; commit(); panel(); };
+    return [chooser,
+      h('p', { className: 'stats' }, `${it.name}\nOriginal: ${total.toLocaleString()} polygons\nPreview: ${now.toLocaleString()} polygons${now < total ? ' (SIMPLIFIED)' : ' (full)'}`),
+      control('Target polygons', target, Math.min(total, 12), total, 1, v => { target = Math.round(v); }),
+      h('div', { className: 'chips' }, btn('Low 10%', () => apply(Math.round(total * 0.1))), btn('Medium 25%', () => apply(Math.round(total * 0.25))), btn('High 50%', () => apply(Math.round(total * 0.5))),
+        btn('Apply', () => apply(target), 'accent'), btn('RENDER (restore)', () => { restore(it.object); it.preview = 0; commit(); panel(); })),
+      h('p', { className: 'note' }, 'Your original model is never changed, and export always uses it.')];
+  },
+  settings() {
+    const num = (label, value, fn) => field(label, h('input', { type: 'number', min: 1, max: 600, value, onchange: e => { const v = +e.target.value; if (v >= 1 && v <= 600) fn(v); } }));
+    return [num('Duration (seconds)', S.duration, v => { S.duration = v; seek(frame); commit(); }),
+      field('Frame rate', choose([24, 30, 60], S.fps, v => {
+        const k = v / S.fps;
+        for (const keys of Object.values(S.tracks)) {
+          const map = new Map(keys.map(x => [Math.round(x.f * k), x]));
+          keys.splice(0, keys.length, ...[...map].map(([f, x]) => ({ ...x, f })));
+        }
+        picked = null; S.fps = +v; seek(frame * k); commit();
+      })),
+      field('Canvas', choose([...new Set(['16:9', '9:16', '1:1', '4:3', S.aspect])], S.aspect, v => { S.aspect = v; shot.aspect = aspect(); shot.updateProjectionMatrix(); sized = ''; commit(); })),
+      btn('App settings', settings, 'wide')];
+  }
+};
+function modeChips(scale = true) {
+  return h('div', { className: 'chips inline' }, [['translate', 'Move'], ['rotate', 'Rotate'], ['scale', 'Scale']].filter(([m]) => scale || m !== 'scale')
+    .map(([m, n]) => btn(n, () => { gizmo.setMode(m); panel(); }, gizmo.mode === m ? 'on' : '')));
+}
+function attach() {
+  const it = item();
+  let target = null;
+  if (sel === 'cam' && tool === 'camera' && !camView) target = shot;
+  else if (it && tool === 'pose') target = it.bones[bone] || null;
+  else if (it && it.object.visible && !(it.overlay && !camView)) target = it.object;
+  if (sel === 'cam' && gizmo.mode === 'scale') gizmo.setMode('translate');
+  if (target) gizmo.attach(target); else gizmo.detach();
+}
+function panel() {
+  const box = $('panel');
+  const open = !!panels[tool];
+  box.hidden = !open;
+  document.querySelectorAll('#tools button').forEach(b => b.classList.toggle('on', b.dataset.tool === tool));
+  if (!open) return;
+  const at = $('panelBody').scrollTop;
+  $('panelBody').replaceChildren(...panels[tool]().filter(Boolean));
+  $('panelBody').scrollTop = at;
+}
+function refresh() {
+  panel(); attach(); drawTimeline();
+  $('warn').hidden = items.filter(i => i.type === 'model').length <= 5;
+  $('quality').textContent = items.some(i => i.preview) ? 'LOW-POLY' : 'FULL';
+}
+
+// ---------- viewport interaction ----------
+gizmo.addEventListener('dragging-changed', e => {
+  orbit.enabled = !e.value;
+  if (!e.value) { edited(sel === 'cam' ? ['cam|position', 'cam|quaternion'] : targetChannels().filter(c => !c.endsWith('visible'))); refresh(); }
+});
+orbit.addEventListener('end', () => { if (camView) { edited(['cam|position', 'cam|quaternion']); drawTimeline(); } });
+function setCamView(on) {
+  camView = on;
+  gizmo.camera = on ? shot : view;
+  orbit.object = on ? shot : view;
+  if (on) {
+    orbit.userData = orbit.target.clone();
+    const distance = Math.max(0.5, shot.position.distanceTo(orbit.target));
+    orbit.target.copy(shot.position).add(shot.getWorldDirection(new THREE.Vector3()).multiplyScalar(distance));
+  } else if (orbit.userData) { orbit.target.copy(orbit.userData); orbit.update(); }
+  $('camview').classList.toggle('on', on);
+  sized = ''; attach();
+}
+let down = null;
+canvas.addEventListener('pointerdown', e => { down = gizmo.axis ? null : [e.clientX, e.clientY]; });
+canvas.addEventListener('pointerup', e => {
+  if (!down || Math.hypot(e.clientX - down[0], e.clientY - down[1]) > 6 || camView) return;
+  const r = canvas.getBoundingClientRect(), x = e.clientX - r.left, y = e.clientY - r.top;
+  const it = item();
+  if (tool === 'pose' && it?.bones.length) {
+    let best = 24, found = -1;
+    const v = new THREE.Vector3();
+    it.bones.forEach((b, i) => {
+      b.getWorldPosition(v).project(view);
+      const d = Math.hypot((v.x + 1) / 2 * r.width - x, (1 - v.y) / 2 * r.height - y);
+      if (d < best) { best = d; found = i; }
+    });
+    if (found >= 0) { bone = found; refresh(); }
+    return;
+  }
+  const ray = new THREE.Raycaster();
+  ray.setFromCamera(new THREE.Vector2(x / r.width * 2 - 1, 1 - y / r.height * 2), view);
+  let o = ray.intersectObjects(items.filter(i => i.object.visible && !i.overlay).map(i => i.object), true)[0]?.object;
+  while (o && !o.userData.item) o = o.parent;
+  sel = o?.userData.item || null;
+  bone = -1;
+  if (sel && tool !== 'object') tool = 'object';
+  refresh();
+});
+
+// ---------- export ----------
+function exportScreen() {
+  play(false);
+  const res = choose(['480p', '720p', '1080p'], '720p'), fps = choose([24, 30, 60], S.fps), quality = choose(['Low', 'Medium', 'High'], 'Medium');
+  const estimate = h('p', { className: 'note' }), bar = h('progress', { max: 1, value: 0, hidden: true }), state = h('p', { className: 'note' });
+  const dims = () => {
+    const short = parseInt(res.value), a = aspect(), even = n => Math.round(n / 2) * 2;
+    return a >= 1 ? [even(short * a), short] : [short, even(short / a)];
+  };
+  const rate = () => { const [w, hh] = dims(); return Math.round(w * hh * fps.value * { Low: 0.06, Medium: 0.12, High: 0.2 }[quality.value]); };
+  const update = () => { estimate.textContent = `${dims().join(' × ')} · about ${(rate() * S.duration / 8e6).toFixed(1)} MB`; };
+  res.onchange = fps.onchange = quality.onchange = update;
+  let cancel = false;
+  const go = btn('EXPORT VIDEO', async () => {
+    go.disabled = true; bar.hidden = false; box.el.dataset.lock = 1; cancel = false; busy = true;
+    const [width, height] = dims(), rateNow = rate(), f = +fps.value, resume = frame;
+    const previews = items.filter(i => i.preview);
+    const before = items.map(i => i.object.quaternion.clone());
+    try {
+      previews.forEach(i => restore(i.object));
+      renderer.setPixelRatio(1); renderer.setSize(width, height, false);
+      fx.reset();
+      const blob = await encode({
+        canvas, width, height, fps: f, bitrate: rateNow, frames: Math.max(1, Math.round(S.duration * f)),
+        draw: i => { frame = i * S.fps / f; evaluate(frame); render(true); },
+        progress: p => { bar.value = p; state.textContent = `Rendering ${Math.round(p * 100)}%`; },
+        cancelled: () => cancel
+      });
+      if (blob) { state.textContent = `Done: ${(blob.size / 1e6).toFixed(1)} MB`; await deliver(blob, P.name); }
+      else state.textContent = 'Export cancelled.';
+    } catch (e) { state.textContent = 'Export failed: ' + e.message; }
+    for (const i of previews) await simplify(i.object, i.preview);
+    items.forEach((i, n) => i.object.quaternion.copy(before[n]));
+    frame = resume; sized = ''; busy = false; fx.reset(); evaluate(frame); drawTimeline();
+    go.disabled = false; delete box.el.dataset.lock;
+  }, 'wide accent');
+  const box = sheet('Export video', field('Resolution', res), field('Frame rate', fps), field('Quality', quality), estimate,
+    h('p', { className: 'note' }, 'This makes an MP4. Your editable project is saved separately.'), go, bar, state,
+    btn('Cancel / close', () => { if (busy) cancel = true; else box.close(); }, 'wide'));
+  update();
+}
+
+// ---------- open / close ----------
+async function openProject(meta) {
+  if (busy) return;
+  busy = true;
+  const loading = sheet('Opening project…', h('div', { className: 'spinner' }));
+  loading.el.dataset.lock = 1;
+  try {
+    const data = await db.load(meta.id);
+    registry = new Map();
+    const { state, assets } = upgrade(data, meta);
+    bgTexture = null;
+    const bg = await db.getBackdrop(meta.id);
+    if (bg) await backdrop(bg);
+    for (const d of state.items) {
+      const it = await create(d.id, d.type, assets.find(a => a.id === d.id).files, d.name);
+      if (!d.bones) d.bones = [];
+      it.preview = d.preview || 0;
+      if (it.preview) await simplify(it.object, it.preview);
+    }
+    P = meta; items = []; apply(state);
+    items.forEach(i => { if (i.clip >= 0) i.mixer.clipAction(i.object.userData.clips[i.clip]).play(); });
+    sel = null; bone = -1; tool = ''; frame = 0; scroll = 0; picked = null; playing = false; undo = []; redo = []; dirty = false;
+    view.position.set(4, 3, 6); orbit.target.set(0, 1, 0); orbit.object = view; orbit.update(); setCamView(false);
+    last = JSON.stringify(snapshot());
+    $('title').textContent = meta.name; status('Saved');
+    $('home').hidden = true; $('editor').hidden = false;
+    busy = false;
+    try { localStorage.openProject = meta.id; } catch {}
+    evaluate(0); refresh(); requestAnimationFrame(loop);
+  } catch (e) {
+    P = null; busy = false;
+    alert('This project could not be opened. It has not been changed. ' + e.message);
+  }
+  loading.close();
+}
+const defaults = (fps, duration, aspectRatio, bg) => ({
+  fps, duration, aspect: aspectRatio, bg, backdrop: false, tracks: {}, fx: {}, light: { ambient: 1.5, main: 2, color: '#ffffff', shadows: true },
+  items: [], shot: { position: [0, 1.6, 6], quaternion: [0, 0, 0, 1], fov: 45 }
+});
+// Projects saved by the first release.
+function upgrade(data, meta) {
+  if (data.state) return data;
+  const state = defaults(30, 5, '16:9', '#141726');
+  state.items = data.models.map(m => ({ id: m.id, type: 'model', name: m.name, position: m.position, quaternion: m.rotation, scale: m.scale, visible: m.visible, clip: -1, opacity: 1, tint: '#ffffff', bones: [] }));
+  return { state, assets: data.models.map(m => ({ id: m.id, files: [...m.files].sort((a, b) => isModel(b.name) - isModel(a.name)) })) };
+}
+async function closeProject() {
+  if (busy) return;
+  play(false);
+  if (dirty) await save(); else await saving;
   if (dirty && !confirm('The latest changes are not saved. Leave anyway?')) return;
   clearTimeout(timer);
   gizmo.detach();
-  models.forEach(m => scene.remove(m.object));
-  // Duplicated models share GPU resources, so dispose each resource once.
   const used = new Set();
-  models.forEach(m => m.object.traverse(o => {
-    if (o.geometry) used.add(o.geometry);
-    [o.material].flat().filter(Boolean).forEach(mat => {
-      used.add(mat);
-      Object.values(mat).forEach(v => v?.isTexture && used.add(v));
+  registry.forEach(it => {
+    it.object.removeFromParent();
+    meshes(it.object).forEach(m => {
+      used.add(m.geometry); if (m.userData.original) used.add(m.userData.original);
+      [m.material].flat().forEach(mat => { used.add(mat); Object.values(mat).forEach(v => v?.isTexture && used.add(v)); });
     });
-  }));
+  });
   used.forEach(r => r.dispose());
-  models = []; selected = null; project = null; dirty = false;
-  $('editor').hidden = true;
-  $('home').hidden = false;
+  registry.clear(); items = []; P = null; sel = null;
+  try { delete localStorage.openProject; } catch {}
+  $('editor').hidden = true; $('home').hidden = false;
   home();
 }
 
 // ---------- home ----------
+function newProject() {
+  let ratio = prefs.aspect;
+  const name = h('input', { type: 'text', value: 'My animation', maxLength: 60 });
+  const custom = h('input', { type: 'text', placeholder: 'Custom, e.g. 21:9', oninput: () => { if (/^\d+:\d+$/.test(custom.value)) { ratio = custom.value; mark(); } } });
+  const cards = h('div', { className: 'chips' }, ['16:9', '9:16', '1:1', '4:3'].map(r => btn(r, () => { ratio = r; custom.value = ''; mark(); }, 'ratio')));
+  const mark = () => [...cards.children].forEach(b => b.classList.toggle('on', b.textContent === ratio));
+  const fps = choose([24, 30, 60], prefs.fps), duration = h('input', { type: 'number', value: 5, min: 1, max: 600 }), bg = h('input', { type: 'color', value: '#1a1c24' });
+  const box = sheet('New project', field('Name', name), cards, field('Custom ratio', custom), field('Frame rate', fps), field('Duration (s)', duration), field('Background', bg),
+    btn('Create project', async () => {
+      const [a, b] = ratio.split(':').map(Number);
+      if (!(a > 0 && b > 0 && a / b <= 4 && b / a <= 4)) return alert('Use a ratio between 1:4 and 4:1.');
+      const meta = { id: uid(), name: name.value.trim() || 'Untitled', created: Date.now(), modified: Date.now(), duration: Math.max(1, Math.min(600, +duration.value || 5)), fps: +fps.value, aspect: ratio, count: 0 };
+      await db.save(meta, { state: defaults(meta.fps, meta.duration, ratio, bg.value), assets: [] });
+      box.close(); openProject(meta);
+    }, 'wide accent'));
+  mark();
+}
+function projectMenu(meta) {
+  menu(meta.name, [
+    ['Open', () => openProject(meta)],
+    ['Rename', async () => { const n = prompt('Project name', meta.name)?.trim(); if (n) { await db.save({ ...meta, name: n, modified: Date.now() }); home(); } }],
+    ['Duplicate', async () => {
+      try {
+        const copy = { ...meta, id: uid(), name: meta.name + ' copy', created: Date.now(), modified: Date.now() };
+        await db.save(copy, await db.load(meta.id));
+        const bg = await db.getBackdrop(meta.id);
+        if (bg) await db.putBackdrop(copy.id, bg);
+      } catch { alert('Could not duplicate. Storage may be full.'); }
+      home();
+    }],
+    ['Delete', async () => { if (confirm(`Delete "${meta.name}" permanently?`)) { await db.remove(meta.id); home(); } }],
+    ['Project information', () => alert(`${meta.name}\nCreated: ${new Date(meta.created).toLocaleString()}\nModified: ${new Date(meta.modified).toLocaleString()}\nCanvas: ${meta.aspect || '16:9'} at ${meta.fps || 30} FPS\nDuration: ${meta.duration || 5}s\nObjects: ${meta.count ?? 'unknown'}`)]
+  ]);
+}
 function card(meta) {
-  const el = document.createElement('div');
-  el.className = 'card';
-  const pic = document.createElement(meta.thumb ? 'img' : 'span');
-  if (meta.thumb) pic.src = meta.thumb; else pic.className = 'blank';
-  const body = document.createElement('div');
-  const name = document.createElement('b');
-  name.textContent = meta.name;
-  const dates = document.createElement('small');
-  dates.textContent = `Edited ${new Date(meta.modified).toLocaleString()}`;
-  const made = document.createElement('small');
-  made.textContent = `Created ${new Date(meta.created).toLocaleDateString()}`;
-  const act = document.createElement('p');
-  act.className = 'act';
-  const button = (label, fn) => {
-    const b = document.createElement('button');
-    b.textContent = label;
-    b.onclick = e => { e.stopPropagation(); fn(); };
-    act.append(b);
-  };
-  button('Rename', async () => {
-    const n = prompt('Project name', meta.name)?.trim();
-    if (n) { await db.save({ ...meta, name: n, modified: Date.now() }); home(); }
-  });
-  button('Duplicate', async () => {
-    try {
-      await db.save({ ...meta, id: uid(), name: meta.name + ' copy', created: Date.now(), modified: Date.now() }, await db.load(meta.id));
-    } catch { alert('Could not duplicate. Storage may be full.'); }
-    home();
-  });
-  button('Delete', async () => {
-    if (confirm(`Delete "${meta.name}" permanently?`)) { await db.remove(meta.id); home(); }
-  });
-  body.append(name, dates, made, act);
-  el.append(pic, body);
-  el.onclick = () => openProject(meta);
+  const more = btn('', e => { e.stopPropagation(); projectMenu(meta); }, 'more', 'more');
+  const el = h('div', { className: 'card', onclick: () => openProject(meta) },
+    meta.thumb ? h('img', { src: meta.thumb, alt: '' }) : h('div', { className: 'blank' }),
+    h('div', {}, h('b', {}, meta.name), h('small', {}, `Edited ${new Date(meta.modified).toLocaleString()}`),
+      h('small', {}, `Created ${new Date(meta.created).toLocaleDateString()} · ${meta.duration || 5}s · ${meta.aspect || '16:9'}`)), more);
+  el.oncontextmenu = e => { e.preventDefault(); projectMenu(meta); };
   return el;
 }
-
+async function checkStorage() {
+  const est = await navigator.storage?.estimate?.();
+  const low = est?.quota && est.quota - est.usage < 200e6;
+  $('storage').textContent = low ? 'Storage is running low. Free up space to keep saving safely.' : '';
+  return est;
+}
 async function home() {
   const all = (await db.list()).sort((a, b) => b.modified - a.modified);
-  $('recent').replaceChildren(...all.slice(0, 3).map(card));
+  $('recent').replaceChildren(...all.slice(0, 4).map(card));
   $('all').replaceChildren(...all.map(card));
-  if (!all.length) $('all').textContent = 'No projects yet.';
+  if (!all.length) $('all').textContent = 'No projects yet. Tap New project to start.';
+  $('recentTitle').hidden = $('recent').hidden = !all.length;
+  checkStorage();
+}
+async function settings() {
   const est = await navigator.storage?.estimate?.();
-  $('storage').textContent = est?.quota && est.quota - est.usage < 200e6 ? 'Storage is running low. Free up space to keep saving safely.' : '';
+  const set = (k, cast = String) => v => { prefs[k] = cast(v); sized = ''; savePrefs(); if (P) drawTimeline(); };
+  const check = (label, k) => field(label, h('input', { type: 'checkbox', checked: prefs[k], onchange: e => set(k, Boolean)(e.target.checked) }));
+  sheet('Settings',
+    h('h4', {}, 'Appearance'), field('Home theme', choose(['light', 'dark'], prefs.theme, set('theme'))),
+    h('h4', {}, 'New projects'), field('Frame rate', choose([24, 30, 60], prefs.fps, set('fps', Number))), field('Canvas', choose(['16:9', '9:16', '1:1', '4:3'], prefs.aspect, set('aspect'))),
+    h('h4', {}, 'Editor'), field('Preview pixel density', choose([0.75, 1, 1.5, 2], prefs.quality, set('quality', Number))), check('Grid and light guide', 'grid'), check('Autosave', 'autosave'),
+    h('h4', {}, 'Storage'), h('p', { className: 'note' }, est ? `${(est.usage / 1e6).toFixed(1)} MB used of about ${(est.quota / 1e9).toFixed(1)} GB available to the app.` : 'Not reported by this device.'),
+    h('h4', {}, 'About'), h('p', { className: 'note' }, '3D Animation Studio 0.2'));
 }
 
-// ---------- buttons ----------
-$('new').onclick = async () => {
-  const name = prompt('Project name', 'My animation')?.trim();
-  if (!name) return;
-  const meta = { id: uid(), name, created: Date.now(), modified: Date.now() };
-  await db.save(meta, { models: [], camera: { position: [4, 3, 6], target: [0, 1, 0] } });
-  openProject(meta);
-};
-$('back').onclick = close;
+// ---------- wiring ----------
+document.querySelectorAll('[data-icon]').forEach(e => e.insertAdjacentHTML('afterbegin', icon(e.dataset.icon)));
+for (const [id, label] of [['import', 'Import'], ['object', 'Object'], ['pose', 'Pose'], ['camera', 'Camera'], ['effects', 'Effects'], ['background', 'Background'], ['lighting', 'Lighting'], ['text', 'Text'], ['unrender', 'UNRENDER'], ['settings', 'Settings']]) {
+  const b = btn(label, () => {
+    tool = tool === id ? '' : id;
+    if (tool === 'effects' && !S.fx[sel]) sel = Object.keys(S.fx)[0] || sel;
+    if (tool === 'camera') sel = 'cam';
+    refresh();
+  }, '', id);
+  b.dataset.tool = id;
+  $('tools').append(b);
+}
+$('new').onclick = newProject;
+$('appSettings').onclick = settings;
+$('back').onclick = closeProject;
 $('save').onclick = save;
-$('file').onchange = async e => { await importFiles(e.target.files); e.target.value = ''; };
-
-function setMode(mode) {
-  gizmo.setMode(mode);
-  document.querySelectorAll('[data-mode]').forEach(b => b.classList.toggle('on', b.dataset.mode === mode));
+$('export').onclick = exportScreen;
+$('undo').onclick = () => step(undo, redo);
+$('redo').onclick = () => step(redo, undo);
+$('play').onclick = () => play();
+$('key').onclick = () => toggleKey();
+const keyframes = () => [...new Set(Object.values(S.tracks).flatMap(k => k.map(x => x.f)))].sort((a, b) => a - b);
+$('prev').onclick = () => seek(keyframes().findLast(f => f < frame) ?? 0);
+$('next').onclick = () => seek(keyframes().find(f => f > frame) ?? end());
+$('graph').onclick = () => graph();
+$('zoomIn').onclick = () => { zoom = Math.min(30, zoom * 1.5); drawTimeline(); };
+$('zoomOut').onclick = () => { zoom = Math.max(0.5, zoom / 1.5); drawTimeline(); };
+$('collapse').onclick = () => { $('editor').classList.toggle('slim'); drawTimeline(); };
+$('close').onclick = () => { tool = ''; refresh(); };
+$('grab').onclick = () => $('panel').classList.toggle('tall');
+// Viewport tools: choose what a one-finger drag does.
+for (const [id, action] of [['orbit', THREE.TOUCH.ROTATE], ['pan', THREE.TOUCH.PAN], ['dolly', THREE.TOUCH.DOLLY_PAN]]) {
+  $(id).onclick = () => {
+    orbit.touches.ONE = action === THREE.TOUCH.DOLLY_PAN ? THREE.TOUCH.PAN : action;
+    orbit.mouseButtons.LEFT = { orbit: THREE.MOUSE.ROTATE, pan: THREE.MOUSE.PAN, dolly: THREE.MOUSE.DOLLY }[id];
+    if (id === 'dolly') { const o = orbit.object.position; o.sub(orbit.target).multiplyScalar(0.8).add(orbit.target); orbit.update(); if (camView) edited(['cam|position']); }
+    ['orbit', 'pan'].forEach(n => $(n).classList.toggle('on', n === id));
+  };
 }
-document.querySelectorAll('[data-mode]').forEach(b => b.onclick = () => setMode(b.dataset.mode));
-
-$('hide').onclick = () => { if (selected) { selected.object.visible = !selected.object.visible; select(selected); changed(); } };
-$('ren').onclick = () => {
-  const n = selected && prompt('Model name', selected.name)?.trim();
-  if (n) { selected.name = n; select(selected); changed(); }
-};
-$('del').onclick = () => {
-  if (!selected || !confirm(`Delete "${selected.name}" from the scene?`)) return;
-  scene.remove(selected.object);
-  models = models.filter(m => m !== selected);
-  select(null);
-  changed();
-};
-$('dup').onclick = async () => {
-  if (!selected) return;
-  const src = selected, target = project;
-  const object = wrap(await parse(src.files));
-  if (project !== target) return;
-  object.position.copy(src.object.position).x += 1;
-  object.quaternion.copy(src.object.quaternion);
-  object.scale.copy(src.object.scale);
-  const m = { id: uid(), name: src.name + ' copy', files: src.files, object };
-  models.push(m);
-  scene.add(object);
-  select(m);
-  changed();
-};
 $('focus').onclick = () => {
-  if (!selected) return;
-  const c = new THREE.Box3().setFromObject(selected.object).getCenter(new THREE.Vector3());
-  camera.position.add(c.clone().sub(orbit.target));
-  orbit.target.copy(c);
-  orbit.update();
-  changed();
+  const target = tool === 'pose' && item()?.bones[bone] ? item().bones[bone].getWorldPosition(new THREE.Vector3()) : item() ? new THREE.Box3().setFromObject(item().object).getCenter(new THREE.Vector3()) : null;
+  if (!target) return;
+  orbit.object.position.add(target.clone().sub(orbit.target)); orbit.target.copy(target); orbit.update();
+  if (camView) edited(['cam|position', 'cam|quaternion']);
 };
-$('reset').onclick = () => { camera.position.set(4, 3, 6); orbit.target.set(0, 1, 0); orbit.update(); changed(); };
-orbit.addEventListener('end', () => changed());
-
-// Tap (not drag) selects a model.
-let down = null;
-renderer.domElement.addEventListener('pointerdown', e => { down = gizmo.axis ? null : [e.clientX, e.clientY]; });
-renderer.domElement.addEventListener('pointerup', e => {
-  if (!down || Math.hypot(e.clientX - down[0], e.clientY - down[1]) > 6) return;
-  const r = renderer.domElement.getBoundingClientRect();
-  const ray = new THREE.Raycaster();
-  ray.setFromCamera(new THREE.Vector2((e.clientX - r.left) / r.width * 2 - 1, -(e.clientY - r.top) / r.height * 2 + 1), camera);
-  const hit = ray.intersectObjects(models.filter(m => m.object.visible).map(m => m.object), true)[0];
-  let o = hit?.object;
-  while (o && !models.some(m => m.object === o)) o = o.parent;
-  select(models.find(m => m.object === o) || null);
-});
-
-// Save when Android puts the app in the background.
+$('reset').onclick = () => { if (camView) setCamView(false); view.position.set(4, 3, 6); orbit.target.set(0, 1, 0); orbit.update(); };
+$('camview').onclick = () => { setCamView(!camView); panel(); };
+new ResizeObserver(() => P && drawTimeline()).observe(tl);
 document.addEventListener('visibilitychange', () => { if (document.hidden && dirty) save(); });
+if (Capacitor.isNativePlatform()) App.addListener('backButton', () => {
+  const modal = document.querySelector('.modal:last-of-type');
+  if (modal) { if (!modal.dataset.lock) modal.remove(); }
+  else if (P && tool) { tool = ''; refresh(); }
+  else if (P) closeProject();
+  else App.exitApp();
+});
+savePrefs();
 navigator.storage?.persist?.();
-home();
+// Recovery: if the app was closed while a project was open, offer to reopen it.
+home().then(async () => {
+  let id;
+  try { id = localStorage.openProject; delete localStorage.openProject; } catch {}
+  const meta = id && (await db.list()).find(m => m.id === id);
+  if (meta && confirm(`Reopen "${meta.name}" where you left off?`)) openProject(meta);
+});

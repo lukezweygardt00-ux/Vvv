@@ -5,13 +5,13 @@ Mobile 3D animation app (three.js in a Capacitor Android shell).
 ## Get the APK
 Open the **Actions** tab, pick the latest successful **Build APK** run, and download `3d-animation-studio-apk`.
 
-This is a debug build. Each run is signed with a new key, so updating over an older install fails, and uninstalling deletes saved projects. Add a permanent signing key before relying on it.
+This is a debug build. The build keeps its signing key in the Actions cache so updates can install over each other, but GitHub drops caches unused for 7 days. If an update refuses to install, uninstalling deletes saved projects.
 
-## Status
-- [x] Stage 1: home screen, icon, project saving, model import and transforms
-- [ ] Stage 2: bone posing, keyframes, timeline, graph editor, undo/redo
-- [ ] Stage 3: camera, images, lighting, effects
-- [ ] Stage 4: UNRENDER, MP4 export
+## Features
+Project library with autosave, GLB/GLTF/OBJ and image import, bone posing, keyframes and Bezier graphs, camera animation, screen effects, lighting, backgrounds, text, UNRENDER preview geometry, MP4 export.
+
+## Not done yet
+Import thumbnails, replacing textures, audio, FBX, Draco/KTX2-compressed GLB. Not yet tested on a real phone.
 
 ## Develop
 `npm ci && npm run build && python3 test.py`

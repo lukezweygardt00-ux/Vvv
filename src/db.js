@@ -25,4 +25,7 @@ export const save = (meta, scene) => run(['meta', 'scene'], 'readwrite', t => {
 export const remove = id => run(['meta', 'scene'], 'readwrite', t => {
   t.objectStore('meta').delete(id);
   t.objectStore('scene').delete(id);
+  t.objectStore('scene').delete(id + ':bg');
 });
+export const getBackdrop = id => load(id + ':bg');
+export const putBackdrop = (id, blob) => run(['scene'], 'readwrite', t => t.objectStore('scene').put(blob, id + ':bg'));
