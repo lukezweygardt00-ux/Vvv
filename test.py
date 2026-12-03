@@ -131,7 +131,7 @@ with sync_playwright() as p:
         print('EXPORT:', pg.inner_text('.dialog'))
     pg.screenshot(path='shots/export.png'); pg.click('.dialog button:has-text("Cancel / close")')
     assert pg.inner_text('#quality') == 'LOW-POLY'
-    tool('particles'); body('Blood').click(); body('Fire').click(); tool('water'); body('Add water pool').click(); pg.wait_for_timeout(500)
+    tool('particles'); body('Blood').click(); body('Fire').click(); tool('water'); body('Add water').click(); pg.wait_for_timeout(500)
     pg.click('#close'); pg.click('#play'); pg.wait_for_timeout(2500); pg.screenshot(path='shots/water.png'); pg.click('#play'); step('particles and water')
     pg.click('#multi'); seek(0) if False else None
     t = pg.locator('#timeline').bounding_box(); seek(116)

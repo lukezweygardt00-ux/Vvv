@@ -13,7 +13,7 @@ import { meshes, countTris, simplify, restore } from './mesh.js';
 import { encode, deliver } from './export.js';
 import { icon } from './icons.js';
 import * as audio from './audio.js';
-import { PARTICLES, particles, updateParticles, water, updateWater, floatAt } from './sim.js';
+import { PARTICLES, particles, updateParticles, water, updateWater, sinkAt } from './sim.js';
 
 const $ = id => document.getElementById(id);
 const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
@@ -227,7 +227,7 @@ async function create(id, type, files, name) {
     it.p = { kind: name, start: 0, length: 600, power: 1 };
     object.add(particles(name));
   } else if (type === 'water') {
-    it.p = { float: true };
+    it.p = { depth: 0.6 };
     const pool = water();
     object.add(pool); it.pool = pool;
   } else if (type === 'image') {
@@ -293,10 +293,9 @@ function simulate() {
   for (const pool of pools) {
     pool.pool.updateMatrixWorld(true);
     updateWater(pool.pool, solid.map(i => ({ id: i.id, points: bodyPoints(i) })), clock);
-    if (!pool.p.float) continue;
     for (const i of solid) {
       if (lifted.some(l => l[0] === i) || (gizmo.dragging && gizmo.object === i.object)) continue;
-      const lift = floatAt(pool.pool, i.object.position, clock);
+      const lift = sinkAt(pool.pool, i.object.position, pool.p.depth ?? 0.6, clock);
       if (lift) { lifted.push([i, i.object.position.y]); i.object.position.y += lift; }
     }
   }
@@ -920,9 +919,9 @@ const panels = {
   },
   water() {
     const it = item()?.type === 'water' ? item() : null;
-    return [h('div', { className: 'chips' }, btn('Add water pool', () => addThing('water', 'Pool'), 'accent'), items.filter(i => i.type === 'water').map(i => btn(i.name, () => { sel = i.id; refresh(); }, i.id === sel ? 'on' : ''))),
-      h('p', { className: 'note' }, 'Move models through the water to make waves and foam. Drag the pool with its handles, or use Scale to resize it.'),
-      ...(it ? [h('div', { className: 'chips' }, modeChips(), btn('Models float', () => { it.p.float = !it.p.float; commit(); panel(); }, it.p.float ? 'on' : ''), btn('Delete', () => removeItem(it), 'danger'))] : [])];
+    return [h('div', { className: 'chips' }, btn('Add water', () => addThing('water', 'Pond'), 'accent'), items.filter(i => i.type === 'water').map(i => btn(i.name, () => { sel = i.id; refresh(); }, i.id === sel ? 'on' : ''))),
+      h('p', { className: 'note' }, 'The pond sits in the ground. Animate a model jumping in (end the jump at floor height) and press play for splashes and foam. Use Scale to resize.'),
+      ...(it ? [h('div', { className: 'chips' }, modeChips(), btn('Delete', () => removeItem(it), 'danger')), control('Depth', it.p.depth ?? 0.6, 0, 2, 0.05, v => { it.p.depth = v; })] : [])];
   },
   presets() {
     const list = presets();

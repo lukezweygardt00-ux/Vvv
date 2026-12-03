@@ -58,7 +58,9 @@ export function updateParticles(points, kind, p, time) {
 }
 
 // ---------- water: a 4 x 4 pool with a height-field wave simulation ----------
-const N = 64, SIZE = 4, LEVEL = 0.6;
+const N = 64, SIZE = 4, LEVEL = 0.03, DROPS = 600;
+// The pond is round: 0 at the centre, 1 at the shore.
+const reach = p => Math.hypot(p.x, p.z) / (SIZE / 2);
 export function water() {
   const group = new THREE.Group();
   const geometry = new THREE.PlaneGeometry(SIZE, SIZE, N - 1, N - 1).rotateX(-Math.PI / 2);
@@ -67,11 +69,21 @@ export function water() {
   surface.position.y = LEVEL;
   surface.receiveShadow = true;
   group.add(surface);
-  const wall = new THREE.MeshStandardMaterial({ color: '#c9d6dc', roughness: 0.6 });
-  const box = (w, h, d, x, y, z) => { const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), wall); m.position.set(x, y, z); m.receiveShadow = true; group.add(m); };
-  box(SIZE, 0.04, SIZE, 0, 0.02, 0);
-  for (const s of [-1, 1]) { box(0.12, 0.72, SIZE + 0.24, s * (SIZE / 2 + 0.06), 0.36, 0); box(SIZE, 0.72, 0.12, 0, 0.36, s * (SIZE / 2 + 0.06)); }
-  group.userData.water = { surface, h: new Float32Array(N * N), v: new Float32Array(N * N), foam: new Float32Array(N * N), last: null, seen: new Map() };
+  // Fade the shoreline into the ground instead of drawing a box around the water.
+  const shore = document.createElement('canvas'); shore.width = shore.height = 128;
+  const g = shore.getContext('2d'), fade = g.createRadialGradient(64, 64, 44, 64, 64, 64);
+  fade.addColorStop(0, '#fff'); fade.addColorStop(1, '#000');
+  g.fillStyle = fade; g.fillRect(0, 0, 128, 128);
+  surface.material.alphaMap = new THREE.CanvasTexture(shore);
+  surface.material.depthWrite = false;
+  surface.renderOrder = 1;
+  const spray = new THREE.BufferGeometry();
+  spray.setAttribute('position', new THREE.BufferAttribute(new Float32Array(DROPS * 3).fill(-9999), 3));
+  const drops = new THREE.Points(spray, new THREE.PointsMaterial({ map: sprite(), color: '#e8f8ff', size: 0.07, transparent: true, depthWrite: false }));
+  drops.frustumCulled = false;
+  drops.renderOrder = 2;
+  group.add(drops);
+  group.userData.water = { surface, drops, splashes: [], count: 0, h: new Float32Array(N * N), v: new Float32Array(N * N), foam: new Float32Array(N * N), last: null, seen: new Map() };
   return group;
 }
 function step(w) {
@@ -86,7 +98,7 @@ function step(w) {
 // bodies: [{ id, points: [Vector3 in world space] }]. Moving bodies push the surface.
 export function updateWater(group, bodies, time) {
   const w = group.userData.water;
-  if (w.last === null || time < w.last || time - w.last > 0.5) { w.h.fill(0); w.v.fill(0); w.foam.fill(0); w.seen.clear(); w.last = time; }
+  if (w.last === null || time < w.last || time - w.last > 0.5) { w.h.fill(0); w.v.fill(0); w.foam.fill(0); w.seen.clear(); w.splashes = []; w.last = time; }
   const steps = Math.min(30, Math.floor((time - w.last) * 60 + 1e-6));
   if (steps > 0) {
     w.last += steps / 60;
@@ -94,7 +106,21 @@ export function updateWater(group, bodies, time) {
     for (const body of bodies) body.points.forEach((world, n) => {
       const key = body.id + ':' + n, p = group.worldToLocal(world.clone()), old = w.seen.get(key);
       w.seen.set(key, p);
-      if (Math.abs(p.x) >= SIZE / 2 || Math.abs(p.z) >= SIZE / 2 || p.y > LEVEL + 0.1 || p.y < 0) return;
+      if (reach(p) >= 0.95 || p.y > LEVEL + 0.1 || p.y < -3) return;
+      // Hitting the surface from above, or wading quickly, throws up spray where it happens.
+      const fall = old ? old.y - p.y : 0, wade = old ? Math.hypot(p.x - old.x, p.z - old.z) : 0;
+      const entered = old && old.y > LEVEL + 0.01 && p.y <= LEVEL + 0.01 && fall > 0.01;
+      const power = entered ? Math.min(2, 0.6 + fall * 8) : wade > 0.04 ? 0.35 : 0;
+      if (power && !w.splashes.some(s => time - s.t < 0.12 && Math.hypot(s.x - p.x, s.z - p.z) < 0.35)) {
+        w.splashes.push({ t: time, x: p.x, z: p.z, power, seed: w.count++ });
+        const sx = Math.round((p.x / SIZE + 0.5) * (N - 1)), sz = Math.round((p.z / SIZE + 0.5) * (N - 1)), r = Math.round(2 + power * 3);
+        for (let dz = -r; dz <= r; dz++) for (let dx = -r; dx <= r; dx++) {
+          const x = sx + dx, z = sz + dz, k = 1 - Math.hypot(dx, dz) / (r + 0.5);
+          if (k <= 0 || x < 0 || z < 0 || x >= N || z >= N) continue;
+          w.v[z * N + x] -= power * k * 0.035;
+          w.foam[z * N + x] = Math.min(1, w.foam[z * N + x] + power * k);
+        }
+      }
       const moved = old ? Math.min(0.3, old.distanceTo(p)) : 0.15;
       if (moved < 0.002) return;
       const cx = Math.round((p.x / SIZE + 0.5) * (N - 1)), cz = Math.round((p.z / SIZE + 0.5) * (N - 1));
@@ -108,6 +134,20 @@ export function updateWater(group, bodies, time) {
     });
     for (let s = 0; s < steps; s++) step(w);
   }
+  w.splashes = w.splashes.filter(s => time - s.t < 1.2).slice(-12);
+  const d = w.drops.geometry.attributes.position;
+  let n = 0;
+  for (const s of w.splashes) {
+    const age = time - s.t, many = Math.min(DROPS - n, Math.round(60 * s.power));
+    for (let i = 0; i < many; i++) {
+      const seed = s.seed * 977 + i, angle = rand(seed) * Math.PI * 2, out = (0.2 + rand(seed + 1) * 0.9) * s.power;
+      const y = LEVEL + (1 + rand(seed + 2) * 2.2) * s.power * age - 4.9 * age * age;
+      if (y < LEVEL) continue;
+      d.setXYZ(n++, s.x + Math.cos(angle) * out * age, y, s.z + Math.sin(angle) * out * age);
+    }
+  }
+  while (n < DROPS) d.setXYZ(n++, 0, -9999, 0);
+  d.needsUpdate = true;
   const a = w.surface.geometry.attributes.position, c = w.surface.geometry.attributes.color;
   const deep = new THREE.Color('#0a5f86'), white = new THREE.Color('#ffffff'), mix = new THREE.Color();
   for (let i = 0; i < N * N; i++) {
@@ -121,10 +161,10 @@ export function updateWater(group, bodies, time) {
   a.needsUpdate = c.needsUpdate = true;
   w.surface.geometry.computeVertexNormals();
 }
-// How far a floating object at this world position should be lifted (null if not in the pool).
-export function floatAt(group, world, time) {
-  const w = group.userData.water, p = group.worldToLocal(world.clone());
-  if (Math.abs(p.x) >= SIZE / 2 || Math.abs(p.z) >= SIZE / 2 || p.y >= LEVEL - 0.15 || p.y < -0.5) return null;
-  const i = Math.round((p.z / SIZE + 0.5) * (N - 1)) * N + Math.round((p.x / SIZE + 0.5) * (N - 1));
-  return (LEVEL - 0.15 - p.y + w.h[i] + Math.sin(time * 2 + p.x * 3) * 0.03) * group.scale.y;
+// How far to lower (and bob) something standing in the pond, so it is in the water rather than on it.
+export function sinkAt(group, world, depth, time) {
+  const p = group.worldToLocal(world.clone()), r = reach(p);
+  if (r >= 0.9 || p.y > 0.15 || p.y < -0.5) return null;
+  const deeper = Math.min(1, (0.9 - r) / 0.3);  // sloping shore
+  return -depth * deeper + Math.sin(time * 2 + p.x * 3) * 0.03 * deeper;
 }
