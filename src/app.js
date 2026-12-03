@@ -13,6 +13,7 @@ import { meshes, countTris, simplify, restore } from './mesh.js';
 import { encode, deliver } from './export.js';
 import { icon } from './icons.js';
 import * as audio from './audio.js';
+import { generate, wantedMoves, limbs } from './generate.js';
 
 const $ = id => document.getElementById(id);
 const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
@@ -619,6 +620,37 @@ function graph(chs) {
   draw();
 }
 
+// ---------- generate a movie ----------
+let spot = null, picking = false, request = '';
+function makeMovie(seconds) {
+  const cast = items.filter(i => i.type === 'model' && i.object.visible);
+  if (!cast.length) return alert('Import at least one 3D model first (Import in the bottom toolbar).');
+  const actors = cast.filter(i => Object.keys(limbs(i.bones)).length), props = cast.filter(i => !actors.includes(i));
+  if (!actors.length && !confirm(`Uh oh. I only found ${cast.length} object(s) with no arms, legs or head I can move, so they can't act. I can make a simple movie where they slide, hop and spin. Make that?`)) return;
+  const asked = wantedMoves(request);
+  if (request.trim() && !asked.length && !confirm("I don't know any of those moves yet. I know: walk, run, wave, dance, jump, spin, bow, cheer, nod and punch. Make a general movie instead?")) return;
+  if (Object.keys(S.tracks).some(c => !c.startsWith('fx|')) && !confirm('This replaces the current movement and camera animation. Undo brings it back. Continue?')) return;
+  play(false);
+  const length = Math.max(Math.ceil(asked.length * 2), seconds);
+  const movie = generate({ text: request, seconds: length, fps: S.fps, actors, props, spot });
+  for (const c of Object.keys(S.tracks)) if (!c.startsWith('fx|')) delete S.tracks[c];
+  Object.assign(S.tracks, movie.tracks);
+  cast.forEach(i => { i.clip = -1; i.mixer?.stopAllAction(); });
+  S.duration = length;
+  // Replace only the sounds an earlier movie added.
+  S.sounds = S.sounds.filter(s => !s.auto);
+  const made = new Map();
+  const jobs = movie.sounds.map(async s => {
+    if (!made.has(s.name)) made.set(s.name, (async () => { const id = uid(), blob = audio.builtin(s.name); clips.set(id, { name: s.name, blob }); buffers.set(id, await audio.decode(blob)); return id; })());
+    return { id: uid(), asset: await made.get(s.name), name: s.name, start: s.start, volume: s.volume, auto: true };
+  });
+  Promise.all(jobs).then(list => {
+    S.sounds.push(...list);
+    sel = null; tool = ''; frame = 0; scroll = 0;
+    setCamView(true); evaluate(0); commit(); refresh(); play(true);
+  });
+}
+
 // ---------- panels ----------
 // A labelled slider + number box with its own keyframe diamond.
 function control(label, value, min, max, stepSize, write, chs) {
@@ -779,6 +811,17 @@ const panels = {
         btn('Use colour only', () => { S.backdrop = false; environment(); commit(); }),
         btn('Sky or backdrop plane', () => pick('image/*', false, async f => { await importFiles(f); const it = item(); if (it?.type === 'image') { it.object.scale.setScalar(6); it.object.position.set(0, 4, -8); commit(); } })))];
   },
+  generate() {
+    const words = h('textarea', { rows: 3, value: request, placeholder: 'Example: make a 30 second movie where they walk in, wave, dance and bow', oninput: () => { request = words.value; } });
+    const length = h('input', { type: 'number', min: 4, max: 120, value: 30 });
+    return [words, field('Length (seconds)', length),
+      h('div', { className: 'chips' }, btn(spot ? 'Spot chosen ✓ (change)' : 'Pick a spot (optional)', () => { picking = true; tool = ''; if (camView) setCamView(false); refresh(); alert('Tap the floor where the action should happen.'); })),
+      btn('Generate movie', () => {
+        const typed = request.match(/(\d+)\s*(s\b|sec)/i);
+        makeMovie(Math.max(4, Math.min(120, Number(typed?.[1] || length.value) || 30)));
+      }, 'wide accent'),
+      h('p', { className: 'note' }, 'Free and works offline. It follows move words (walk, run, wave, dance, jump, spin, bow, cheer, nod, punch). It does not understand full stories. Rigged characters act; other objects only move.')];
+  },
   sound() {
     const s = S.sounds.find(x => x.id === sel);
     return [
@@ -916,6 +959,13 @@ canvas.addEventListener('pointerup', e => {
     if (found >= 0) { bone = found; refresh(); }
     return;
   }
+  if (picking) {
+    const floor = new THREE.Raycaster();
+    floor.setFromCamera(new THREE.Vector2(x / r.width * 2 - 1, 1 - y / r.height * 2), view);
+    const hit = floor.ray.intersectPlane(new THREE.Plane(new THREE.Vector3(0, 1, 0), 0), new THREE.Vector3());
+    if (hit && hit.length() < 30) { spot = { x: hit.x, z: hit.z }; picking = false; tool = 'generate'; refresh(); }
+    return;
+  }
   const ray = new THREE.Raycaster();
   ray.setFromCamera(new THREE.Vector2(x / r.width * 2 - 1, 1 - y / r.height * 2), view);
   let o = ray.intersectObjects(items.filter(i => i.object.visible && !i.overlay).map(i => i.object), true)[0]?.object;
@@ -981,7 +1031,7 @@ async function openProject(meta) {
     registry = new Map();
     const { state, assets } = upgrade(data, meta);
     bgTexture = null;
-    clips = new Map(); buffers = new Map();
+    clips = new Map(); buffers = new Map(); spot = null; picking = false; request = '';
     for (const s of state.sounds || []) {
       if (clips.has(s.asset)) continue;
       const file = assets.find(a => a.id === s.asset).files[0];
@@ -1117,7 +1167,7 @@ async function settings() {
 
 // ---------- wiring ----------
 document.querySelectorAll('[data-icon]').forEach(e => e.insertAdjacentHTML('afterbegin', icon(e.dataset.icon)));
-for (const [id, label] of [['import', 'Import'], ['object', 'Object'], ['pose', 'Pose'], ['camera', 'Camera'], ['effects', 'Effects'], ['sound', 'Sound'], ['background', 'Background'], ['lighting', 'Lighting'], ['text', 'Text'], ['unrender', 'UNRENDER'], ['settings', 'Settings']]) {
+for (const [id, label] of [['import', 'Import'], ['generate', 'Generate'], ['object', 'Object'], ['pose', 'Pose'], ['camera', 'Camera'], ['effects', 'Effects'], ['sound', 'Sound'], ['background', 'Background'], ['lighting', 'Lighting'], ['text', 'Text'], ['unrender', 'UNRENDER'], ['settings', 'Settings']]) {
   const b = btn(label, () => {
     tool = tool === id ? '' : id;
     if (tool === 'effects' && !S.fx[sel]) sel = Object.keys(S.fx)[0] || sel;

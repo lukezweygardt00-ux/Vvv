@@ -131,6 +131,8 @@ with sync_playwright() as p:
         print('EXPORT:', pg.inner_text('.dialog'))
     pg.screenshot(path='shots/export.png'); pg.click('.dialog button:has-text("Cancel / close")')
     assert pg.inner_text('#quality') == 'LOW-POLY'
+    tool('generate'); pg.fill('#panelBody textarea', 'a 12 second movie: walk in, wave, dance'); body('Generate movie').click()
+    pg.wait_for_function("document.querySelector('#time').textContent.endsWith('00:12.00')"); pg.wait_for_timeout(1500); pg.screenshot(path='shots/movie.png'); step('generate movie')
     pg.click('#back'); pg.wait_for_selector('#home', state='visible'); pg.screenshot(path='shots/home.png')
     pg.locator('#all .more').first.click(); pg.click('.dialog button:has-text("Duplicate")'); pg.wait_for_function("document.querySelectorAll('#all .card').length==2")
     pg.locator('#all .more').first.click(); pg.click('.dialog button:has-text("Delete")'); pg.wait_for_function("document.querySelectorAll('#all .card').length==1"); step('project menu')
