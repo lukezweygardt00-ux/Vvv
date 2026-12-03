@@ -1,5 +1,5 @@
 # End-to-end check of the web app in a phone-sized Chromium. Run after `npm run build`.
-import base64, functools, http.server, json, math, os, struct, threading
+import base64, functools, http.server, json, math, os, struct, threading, wave
 from playwright.sync_api import sync_playwright
 from PIL import Image
 
@@ -34,6 +34,9 @@ def rig(path, seg=40, rings=40):
       'bufferViews':views,'buffers':[{'byteLength':len(blob),'uri':'data:application/octet-stream;base64,'+base64.b64encode(blob).decode()}]}, open(path,'w'))
     return len(idx) // 3
 total = rig('shots/rig.gltf')
+with wave.open('shots/beep.wav', 'wb') as f:
+    f.setnchannels(1); f.setsampwidth(2); f.setframerate(22050)
+    f.writeframes(b''.join(struct.pack('<h', int(12000 * math.sin(i / 4))) for i in range(11025)))
 Image.new('RGBA', (200, 100), (255, 120, 0, 160)).save('shots/card.png')
 
 H = functools.partial(http.server.SimpleHTTPRequestHandler, directory='www')
@@ -90,6 +93,10 @@ with sync_playwright() as p:
     tool('import'); pickfile(body('Images'), 'shots/card.png'); pg.wait_for_function("document.querySelectorAll('#panelBody .row-item').length==2")
     tool('text'); pg.fill('#panelBody input[type=text]', 'Hello'); body('Add text').click(); pg.wait_for_timeout(800); step('lighting, background, image, text')
 
+    tool('sound'); body('Boom').click(); pg.wait_for_selector('#panelBody .control')
+    pickfile(body('Add audio file'), 'shots/beep.wav'); pg.wait_for_selector('#panelBody button:has-text("beep")')
+    setv('Start', 0.5); setv('Volume', 0.5); pg.screenshot(path='shots/sound.png'); step('built-in and imported sounds')
+
     tool('unrender'); body('rig').click(); body('Medium 25%').click(); pg.wait_for_function("document.querySelector('.stats').textContent.includes('SIMPLIFIED')")
     print(pg.inner_text('.stats')); pg.screenshot(path='shots/unrender.png'); step('unrender')
 
@@ -115,6 +122,7 @@ with sync_playwright() as p:
     pg.locator('#panelBody .row-item', has_text='rig').click(); tool('pose'); pg.locator('.tree button', has_text='Spine').click(); seek(116); tool('pose'); assert abs(value('Rotation Z') - 30) < 0.1; step('save and reopen')
 
     tool('settings'); setv_ = pg.locator('#panelBody input[type=number]').first; setv_.fill('1'); setv_.dispatch_event('change')
+    tool('sound'); body('Boom').click(); assert value('Volume') == 1
     pg.click('#export'); pg.locator('.dialog select').first.select_option('480p')
     try:
         with pg.expect_download(timeout=240000) as dl: pg.click('.dialog button:has-text("EXPORT VIDEO")')

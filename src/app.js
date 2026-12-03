@@ -12,6 +12,7 @@ import { FX, createFx } from './fx.js';
 import { meshes, countTris, simplify, restore } from './mesh.js';
 import { encode, deliver } from './export.js';
 import { icon } from './icons.js';
+import * as audio from './audio.js';
 
 const $ = id => document.getElementById(id);
 const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
@@ -70,6 +71,7 @@ let P = null;          // open project: meta
 let S = null;          // editable settings: fps, duration, aspect, tracks, fx, light
 let items = [];        // objects in the scene
 let registry = new Map();  // every item loaded this session, so undo can bring one back
+let clips = new Map(), buffers = new Map();  // sound files and their decoded audio, kept for undo
 let sel = null;        // 'cam' | item id | null
 let bone = -1;
 let tool = '', tab = 'Transform', frame = 0, playing = false, camView = false, dirty = false, busy = false;
@@ -77,6 +79,7 @@ let undo = [], redo = [], last = '', timer = 0, saving = Promise.resolve(), zoom
 const expanded = new Set();
 
 const item = () => items.find(i => i.id === sel);
+const startSound = () => audio.start(S.sounds, buffers, frame / S.fps, S.duration);
 const end = () => Math.max(1, Math.round(S.duration * S.fps));
 const aspect = () => { const [a, b] = S.aspect.split(':').map(Number); return a / b || 16 / 9; };
 
@@ -144,6 +147,7 @@ function snapshot() {
 function apply(data) {
   const { items: list, shot: c, ...settings } = clone(data);
   S = settings;
+  S.sounds ||= [];
   items.forEach(i => i.object.removeFromParent());
   items = list.map(d => {
     const it = registry.get(d.id);
@@ -185,7 +189,7 @@ function save() {
   clearTimeout(timer);
   if (!P || busy) return saving;
   const meta = P, state = snapshot();
-  const assets = items.map(i => ({ id: i.id, files: i.files }));
+  const assets = [...items.map(i => ({ id: i.id, files: i.files })), ...[...new Set(S.sounds.map(s => s.asset))].map(id => ({ id, files: [clips.get(id)] }))];
   meta.thumb = thumbnail() || meta.thumb;
   Object.assign(meta, { modified: Date.now(), duration: S.duration, fps: S.fps, aspect: S.aspect, count: items.length });
   dirty = false;
@@ -287,6 +291,20 @@ async function duplicate() {
   material(it); commit(); refresh();
 }
 
+// ---------- sounds ----------
+async function addSound(name, blob) {
+  const project = P, asset = uid();
+  let buffer;
+  try { buffer = await audio.decode(blob); } catch { return alert(`Could not read ${name} as audio. Try an MP3, WAV, M4A or OGG file.`); }
+  if (P !== project) return;
+  clips.set(asset, { name, blob });
+  buffers.set(asset, buffer);
+  // A sound added at the very end starts at the beginning instead of falling off the timeline.
+  const sound = { id: uid(), asset, name, start: frame >= end() ? 0 : frame / S.fps, volume: 1 };
+  S.sounds.push(sound);
+  sel = sound.id; commit(); refresh();
+}
+
 // ---------- environment ----------
 let bgTexture = null, bgBlob = null;
 function environment() {
@@ -355,7 +373,7 @@ function loop(now) {
   if (busy) return;
   if (playing) {
     const f = (startFrame + Math.floor(Math.max(0, now - startAt) / 1000 * S.fps)) % (end() + 1);
-    if (f !== frame) { frame = f; evaluate(frame); drawTimeline(); }
+    if (f !== frame) { const wrapped = f < frame; frame = f; evaluate(frame); drawTimeline(); if (wrapped) startSound(); }
   }
   layout();
   items.forEach(i => { if (i.billboard) i.object.quaternion.copy(camView ? shot.quaternion : view.quaternion); });
@@ -363,7 +381,7 @@ function loop(now) {
 }
 function play(on = !playing) {
   if (on) {
-    if (!Object.values(S.tracks).some(k => k.length > 1) && !items.some(i => i.clip >= 0) && !S.fx.Shake?.on)
+    if (!Object.values(S.tracks).some(k => k.length > 1) && !items.some(i => i.clip >= 0) && !S.fx.Shake?.on && !S.sounds.length)
       return alert('Nothing moves yet. Add a keyframe, drag the white playhead to a later time, then move the object or bone and add another keyframe.\n\nFor an animation that came with your model: Object > Animation > File animation.');
     // Close the tool panel so the whole animation and timeline are visible.
     if (tool) { tool = ''; refresh(); }
@@ -371,6 +389,7 @@ function play(on = !playing) {
   playing = on;
   startAt = performance.now(); startFrame = frame >= end() ? 0 : frame;
   fx.reset();
+  if (on) startSound(); else audio.stop();
   $('play').innerHTML = icon(on ? 'pause' : 'play');
   if (!on) { drawTimeline(); panel(); }
 }
@@ -382,7 +401,7 @@ function seek(f) {
 
 // ---------- timeline ----------
 const tl = $('timeline'), LABEL = 104, ROW = 28, RULER = 24;
-const COLORS = { m: '#3a8dff', b: '#b07cff', cam: '#ffb020', fx: '#2fd39a' };
+const COLORS = { m: '#3a8dff', b: '#b07cff', cam: '#ffb020', fx: '#2fd39a', snd: '#ff6f91' };
 let rows = [], vscroll = 0;
 function buildRows() {
   const all = Object.keys(S.tracks);
@@ -402,6 +421,7 @@ function buildRows() {
     group(it.id, (it.type === 'image' ? '▣ ' : '◆ ') + it.name, own, children);
   }
   group('cam', '● Camera', all.filter(c => c.startsWith('cam|')), [['position', ['cam|position']], ['rotation', ['cam|quaternion']], ['zoom / FOV', ['cam|fov']]]);
+  for (const s of S.sounds) rows.push({ id: s.id, name: '♪ ' + s.name, chs: [], sound: s, group: false });
   for (const n of Object.keys(S.fx)) {
     const chs = all.filter(c => c.startsWith(`fx|${n}|`));
     group('fx:' + n, '✦ ' + n, chs, subs(`fx|${n}|`));
@@ -430,8 +450,12 @@ function drawTimeline() {
       g.save(); g.translate(x, y + ROW / 2); g.rotate(Math.PI / 4);
       g.fillStyle = on ? '#fff' : color; g.fillRect(-5, -5, 10, 10); g.restore();
     }
+    if (r.sound) {
+      const x = fx2x(r.sound.start * S.fps), width = Math.max(6, (buffers.get(r.sound.asset)?.duration || 0) * S.fps * zoom);
+      g.fillStyle = COLORS.snd; g.globalAlpha = 0.8; g.fillRect(x, y + 6, width, ROW - 13); g.globalAlpha = 1;
+    }
     g.fillStyle = '#26262d'; g.fillRect(0, y, LABEL, ROW - 1);
-    g.fillStyle = color; g.fillRect(0, y, 3, ROW - 1);
+    g.fillStyle = r.sound ? COLORS.snd : color; g.fillRect(0, y, 3, ROW - 1);
     g.fillStyle = '#ddd';
     g.fillText(((r.group ? (expanded.has(r.id) ? '▾ ' : '▸ ') : '') + r.name).slice(0, 17), 6, y + ROW / 2);
   });
@@ -461,6 +485,12 @@ tl.onpointerdown = e => {
   const row = y > RULER ? rows[Math.floor((y - RULER + vscroll) / ROW)] : null;
   drag = { x, y, row, moved: false, mode: 'scrub', scroll, vscroll };
   if (row && x < LABEL) drag.mode = 'label';
+  else if (row?.sound) {
+    const from = fx2x(row.sound.start * S.fps), width = Math.max(24, (buffers.get(row.sound.asset)?.duration || 0) * S.fps * zoom);
+    drag.mode = x >= from - 8 && x <= from + width ? 'sound' : 'pan';
+    drag.start = row.sound.start;
+    if (playing) play(false);
+  }
   else if (row) {
     const f = framesOf(row.chs).find(f => Math.abs(fx2x(f) - x) < 10);
     if (f !== undefined) { drag.mode = 'key'; picked = { chs: row.chs.filter(c => S.tracks[c]?.some(k => k.f === f)), f }; seek(f); }
@@ -481,6 +511,7 @@ tl.onpointermove = e => {
   if (!drag.moved) return;
   const at = (e.offsetX - LABEL - 12 + scroll) / zoom;
   if (drag.mode === 'scrub') seek(at);
+  else if (drag.mode === 'sound') { drag.row.sound.start = Math.max(0, Math.min(end() - 1, Math.round(drag.start * S.fps + dx / zoom))) / S.fps; drawTimeline(); }
   else if (drag.mode === 'key') moveKey(Math.max(0, Math.min(end(), Math.round(at))));
   else { scroll = Math.max(0, drag.scroll - dx); vscroll = drag.vscroll - dy; drawTimeline(); }
 };
@@ -491,10 +522,12 @@ tl.onpointerup = tl.onpointercancel = e => {
   const { row, moved, mode } = drag;
   drag = null;
   if (mode === 'key' && moved) commit();
+  if (mode === 'sound') { sel = row.id; tool = 'sound'; commit(); refresh(); }
   if (row && !moved && mode === 'label') {
     if (row.group) expanded.has(row.id) ? expanded.delete(row.id) : expanded.add(row.id);
     if (row.id === 'cam') { sel = 'cam'; tool = 'camera'; }
     else if (row.id.startsWith('fx:')) { sel = row.id.slice(3); tool = 'effects'; }
+    else if (row.sound) { sel = row.id; tool = 'sound'; }
     else {
       sel = row.id; tool = 'object';
       const m = row.chs[0]?.match(/^b\|[^|]+\|(\d+)/);
@@ -746,6 +779,23 @@ const panels = {
         btn('Use colour only', () => { S.backdrop = false; environment(); commit(); }),
         btn('Sky or backdrop plane', () => pick('image/*', false, async f => { await importFiles(f); const it = item(); if (it?.type === 'image') { it.object.scale.setScalar(6); it.object.position.set(0, 4, -8); commit(); } })))];
   },
+  sound() {
+    const s = S.sounds.find(x => x.id === sel);
+    return [
+      h('div', { className: 'chips' }, btn('Add audio file', () => pick('audio/*', true, async list => { for (const f of list) await addSound(f.name.replace(/\.\w+$/, ''), f); }), 'accent')),
+      h('div', { className: 'chips' }, h('small', {}, 'Built in'), Object.keys(audio.BUILTIN).map(n => btn(n, () => addSound(n, audio.builtin(n))))),
+      h('p', { className: 'note' }, 'New sounds start at the white playhead. Drag the pink bar on the timeline to move one.'),
+      h('div', { className: 'chips' }, S.sounds.map(x => btn(x.name, () => { sel = x.id; refresh(); }, x.id === sel ? 'on' : ''))),
+      ...(s ? [
+        control('Start (seconds)', s.start, 0, S.duration, 1 / S.fps, v => { s.start = Math.max(0, Math.min(S.duration, v)); }),
+        control('Volume', s.volume, 0, 2, 0.05, v => { s.volume = Math.max(0, Math.min(2, v)); }),
+        h('div', { className: 'chips' },
+          btn('Preview', () => { if (playing) play(false); audio.start([{ ...s, start: 0 }], buffers, 0, 600); }),
+          btn('Move to playhead', () => { s.start = frame / S.fps; commit(); refresh(); }),
+          btn('Duplicate', () => { const copy = { ...s, id: uid(), start: frame / S.fps }; S.sounds.push(copy); sel = copy.id; commit(); refresh(); }),
+          btn('Delete', () => { audio.stop(); S.sounds = S.sounds.filter(x => x !== s); sel = null; commit(); refresh(); }, 'danger'))
+      ] : [])];
+  },
   lighting() {
     const l = S.light;
     const set = k => v => { l[k] = v; environment(); };
@@ -898,7 +948,9 @@ function exportScreen() {
       previews.forEach(i => restore(i.object));
       renderer.setPixelRatio(1); renderer.setSize(width, height, false);
       fx.reset();
+      const track = await audio.mix(S.sounds, buffers, Math.max(1, Math.round(S.duration * f)) / f);
       const blob = await encode({
+        audio: track,
         canvas, width, height, fps: f, bitrate: rateNow, frames: Math.max(1, Math.round(S.duration * f)),
         draw: i => { frame = i * S.fps / f; evaluate(frame); render(true); },
         progress: p => { bar.value = p; state.textContent = `Rendering ${Math.round(p * 100)}%`; },
@@ -929,6 +981,13 @@ async function openProject(meta) {
     registry = new Map();
     const { state, assets } = upgrade(data, meta);
     bgTexture = null;
+    clips = new Map(); buffers = new Map();
+    for (const s of state.sounds || []) {
+      if (clips.has(s.asset)) continue;
+      const file = assets.find(a => a.id === s.asset).files[0];
+      clips.set(s.asset, file);
+      buffers.set(s.asset, await audio.decode(file.blob));
+    }
     const bg = await db.getBackdrop(meta.id);
     if (bg) await backdrop(bg);
     for (const d of state.items) {
@@ -955,7 +1014,7 @@ async function openProject(meta) {
 }
 const defaults = (fps, duration, aspectRatio, bg) => ({
   fps, duration, aspect: aspectRatio, bg, backdrop: false, tracks: {}, fx: {}, light: { ambient: 1.5, main: 2, color: '#ffffff', shadows: true },
-  items: [], shot: { position: [0, 1.6, 6], quaternion: [0, 0, 0, 1], fov: 45 }
+  sounds: [], items: [], shot: { position: [0, 1.6, 6], quaternion: [0, 0, 0, 1], fov: 45 }
 });
 // Projects saved by the first release.
 function upgrade(data, meta) {
@@ -980,7 +1039,7 @@ async function closeProject() {
     });
   });
   used.forEach(r => r.dispose());
-  registry.clear(); items = []; P = null; sel = null;
+  registry.clear(); clips.clear(); buffers.clear(); items = []; P = null; sel = null;
   try { delete localStorage.openProject; } catch {}
   $('editor').hidden = true; $('home').hidden = false;
   home();
@@ -1058,7 +1117,7 @@ async function settings() {
 
 // ---------- wiring ----------
 document.querySelectorAll('[data-icon]').forEach(e => e.insertAdjacentHTML('afterbegin', icon(e.dataset.icon)));
-for (const [id, label] of [['import', 'Import'], ['object', 'Object'], ['pose', 'Pose'], ['camera', 'Camera'], ['effects', 'Effects'], ['background', 'Background'], ['lighting', 'Lighting'], ['text', 'Text'], ['unrender', 'UNRENDER'], ['settings', 'Settings']]) {
+for (const [id, label] of [['import', 'Import'], ['object', 'Object'], ['pose', 'Pose'], ['camera', 'Camera'], ['effects', 'Effects'], ['sound', 'Sound'], ['background', 'Background'], ['lighting', 'Lighting'], ['text', 'Text'], ['unrender', 'UNRENDER'], ['settings', 'Settings']]) {
   const b = btn(label, () => {
     tool = tool === id ? '' : id;
     if (tool === 'effects' && !S.fx[sel]) sel = Object.keys(S.fx)[0] || sel;
