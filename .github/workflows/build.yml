@@ -8,6 +8,9 @@ permissions:
 jobs:
   apk:
     runs-on: ubuntu-latest
+    env:
+      # Pin where Gradle creates its debug key so the cache step below can find it.
+      ANDROID_USER_HOME: /home/runner/.android
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
