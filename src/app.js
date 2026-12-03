@@ -78,7 +78,7 @@ let bone = -1;
 let tool = '', tab = 'Transform', frame = 0, playing = false, camView = false, dirty = false, busy = false;
 let undo = [], redo = [], last = '', timer = 0, saving = Promise.resolve(), zoom = 4, scroll = 0, picked = null, clipboard = null;
 const expanded = new Set();
-let selecting = null;  // Set of 'channel@frame' while multi-selecting
+let selecting = null; placing = false;  // Set of 'channel@frame' while multi-selecting
 const presets = () => { try { return JSON.parse(localStorage.presets || '[]'); } catch { return []; } };
 const storePresets = list => { try { localStorage.presets = JSON.stringify(list); } catch { alert('Could not save the preset. Storage may be full.'); } };
 
@@ -340,6 +340,46 @@ async function backdrop(blob) {
   bgBlob = blob;
 }
 
+// ---------- first person ----------
+// The eye point is stored relative to a bone (or the model itself), so it moves with it.
+let placing = false;
+const eyeMark = new THREE.Mesh(new THREE.SphereGeometry(0.05), new THREE.MeshBasicMaterial({ color: '#ff3df0', depthTest: false, transparent: true }));
+eyeMark.renderOrder = 20;
+scene.add(eyeMark);
+const povParent = () => {
+  const it = S.pov && items.find(i => i.id === S.pov.id);
+  return it ? it.bones[S.pov.bone] || it.object : null;
+};
+// point is in world space; the view starts out looking where the model faces.
+function setPov(it, boneIndex, point) {
+  it.object.updateMatrixWorld(true);
+  const parent = it.bones[boneIndex] || it.object;
+  const facing = it.object.getWorldQuaternion(new THREE.Quaternion()).multiply(new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), Math.PI));
+  S.pov = { on: true, id: it.id, bone: boneIndex, pos: parent.worldToLocal(point.clone()).toArray(), quat: parent.getWorldQuaternion(new THREE.Quaternion()).invert().multiply(facing).toArray(), turn: 0, tilt: 0 };
+  commit(); refresh();
+}
+function autoPov(it) {
+  it.object.updateMatrixWorld(true);
+  const head = it.bones.findIndex(b => /head/i.test(b.name) && !/end|top/i.test(b.name));
+  const box = new THREE.Box3().setFromObject(it.object);
+  const point = head >= 0 ? it.bones[head].getWorldPosition(new THREE.Vector3()) : box.getCenter(new THREE.Vector3()).setY(box.max.y - (box.max.y - box.min.y) * 0.1);
+  point.add(new THREE.Vector3(0, 0.08, 0.25).applyQuaternion(it.object.getWorldQuaternion(new THREE.Quaternion())));
+  setPov(it, head, point);
+}
+// Temporarily moves the shot camera to the eye point; returns a function that puts it back.
+function povCamera() {
+  const parent = povParent();
+  eyeMark.visible = false;
+  if (!S.pov?.on || !parent) return () => {};
+  const position = shot.position.clone(), quaternion = shot.quaternion.clone();
+  scene.updateMatrixWorld();
+  shot.position.copy(parent.localToWorld(new THREE.Vector3().fromArray(S.pov.pos)));
+  shot.quaternion.copy(parent.getWorldQuaternion(new THREE.Quaternion()).multiply(new THREE.Quaternion().fromArray(S.pov.quat))
+    .multiply(new THREE.Quaternion().setFromEuler(new THREE.Euler(THREE.MathUtils.degToRad(S.pov.tilt), THREE.MathUtils.degToRad(S.pov.turn), 0, 'YXZ'))));
+  eyeMark.position.copy(shot.position);
+  return () => { shot.position.copy(position); shot.quaternion.copy(quaternion); };
+}
+
 // ---------- drawing ----------
 let sized = '';
 function layout() {
@@ -373,14 +413,18 @@ function helpers(show) {
 }
 function render(clean) {
   simulate();
+  const back = povCamera();
+  eyeMark.visible = !clean && !camView && !!S.pov?.on && !!povParent();
+  orbit.enabled = !(camView && S.pov?.on) && !gizmo.dragging;
   helpers(!clean);
   scene.updateMatrixWorld();
   shotHelper.update();
   fx.render(scene, camView || clean ? shot : view, S.fx, frame / S.fps);
+  back();
 }
 function thumbnail() {
   if (!canvas.width || !canvas.height) return '';
-  helpers(false); scene.updateMatrixWorld();
+  helpers(false); eyeMark.visible = false; scene.updateMatrixWorld();
   fx.render(scene, camView ? shot : view, S.fx, frame / S.fps);
   const t = h('canvas', { width: 320, height: 240 }), k = Math.max(320 / canvas.width, 240 / canvas.height);
   t.getContext('2d').drawImage(canvas, (320 - canvas.width * k) / 2, (240 - canvas.height * k) / 2, canvas.width * k, canvas.height * k);
@@ -825,10 +869,35 @@ const panels = {
       h('div', { className: 'chips' }, btn(keyed(chs) ? 'Remove keyframe' : 'Add keyframe', () => toggleKey(chs), 'accent'), btn('Graph', () => graph(chs)), btn('Reset bone', () => resetBones(it, [bone]))),
       ...vectorControls(`b|${it.id}|${bone}`, b)] : [h('p', { className: 'note' }, 'Tap a bone dot or pick one from the list.')])];
   },
+  firstPerson() {
+    const models = items.filter(i => i.type === 'model');
+    const pov = S.pov, it = pov && models.find(i => i.id === pov.id);
+    const out = [h('div', { className: 'chips' }, h('small', {}, 'First person'),
+      models.length ? models.map(m => btn(m.name, () => autoPov(m), pov?.on && pov.id === m.id ? 'on' : '')) : h('span', { className: 'note' }, 'Import a model first.'))];
+    if (!pov?.on || !it) return out;
+    const nudge = axis => v => {
+      const parent = povParent(), world = parent.localToWorld(new THREE.Vector3().fromArray(pov.pos));
+      world[axis] = v;
+      pov.pos = parent.worldToLocal(world).toArray();
+    };
+    const at = povParent().localToWorld(new THREE.Vector3().fromArray(pov.pos));
+    return [...out,
+      h('p', { className: 'note' }, 'The pink dot is the eye point. Preview and export now show this model\'s view.'),
+      h('div', { className: 'chips' },
+        btn('Tap to place eye', () => { placing = true; tool = ''; if (camView) setCamView(false); refresh(); alert('Tap the spot on the model where its eyes should be.'); }),
+        btn('Look through', () => { setCamView(true); panel(); }, 'accent'),
+        btn('Turn off', () => { pov.on = false; commit(); refresh(); })),
+      it.bones.length ? field('Follows', (() => {
+        const s = h('select', { onchange: () => setPov(it, +s.value, povParent().localToWorld(new THREE.Vector3().fromArray(pov.pos))) }, it.bones.map((b, i) => h('option', { value: i }, b.name || 'bone ' + i)));
+        s.value = pov.bone; return s;
+      })()) : null,
+      control('Eye left/right', at.x, -10, 10, 0.01, nudge('x')), control('Eye height', at.y, -2, 10, 0.01, nudge('y')), control('Eye front/back', at.z, -10, 10, 0.01, nudge('z')),
+      control('Look left/right', pov.turn, -180, 180, 1, v => { pov.turn = v; }), control('Look up/down', pov.tilt, -90, 90, 1, v => { pov.tilt = v; })];
+  },
   camera() {
     sel = 'cam';
     const lens = v => { shot.fov = v; shot.updateProjectionMatrix(); };
-    return [h('div', { className: 'chips' },
+    return [...panels.firstPerson(), h('div', { className: 'chips' },
       btn(camView ? 'Leave camera view' : 'Look through camera', () => { setCamView(!camView); panel(); }, 'accent'),
       btn('Use current view', () => { shot.position.copy(view.position); shot.quaternion.copy(view.quaternion); edited(['cam|position', 'cam|quaternion']); refresh(); }),
       btn('Key camera', () => toggleKey(['cam|position', 'cam|quaternion', 'cam|fov'])),
@@ -1012,6 +1081,19 @@ canvas.addEventListener('pointerup', e => {
       if (d < best) { best = d; found = i; }
     });
     if (found >= 0) { bone = found; refresh(); }
+    return;
+  }
+  if (placing) {
+    const target = items.find(i => i.id === S.pov?.id);
+    const aimRay = new THREE.Raycaster();
+    aimRay.setFromCamera(new THREE.Vector2(x / r.width * 2 - 1, 1 - y / r.height * 2), view);
+    const hit = target && aimRay.intersectObject(target.object, true)[0];
+    if (!hit) return;
+    // Follow the head if there is one, otherwise the closest bone.
+    let near = target.bones.findIndex(b => /head/i.test(b.name) && !/end|top/i.test(b.name));
+    if (near < 0 && target.bones.length) near = target.bones.map((b, i) => [b.getWorldPosition(new THREE.Vector3()).distanceTo(hit.point), i]).sort((a, b) => a[0] - b[0])[0][1];
+    placing = false; tool = 'camera';
+    setPov(target, near, hit.point);
     return;
   }
   const ray = new THREE.Raycaster();

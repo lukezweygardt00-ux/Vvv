@@ -133,6 +133,11 @@ with sync_playwright() as p:
     assert pg.inner_text('#quality') == 'LOW-POLY'
     tool('particles'); body('Blood').click(); body('Fire').click(); pg.wait_for_timeout(500)
     pg.click('#close'); pg.click('#play'); pg.wait_for_timeout(2500); pg.screenshot(path='shots/particles.png'); pg.click('#play'); step('particles')
+    tool('camera'); pg.locator('#panelBody .chips', has_text='First person').locator('button', has_text='rig').click()
+    body('Look through').click(); pg.click('#close'); seek(100); pg.wait_for_timeout(800); pg.screenshot(path='shots/fp1.png')
+    seek(215); pg.wait_for_timeout(800); pg.screenshot(path='shots/fp2.png')
+    assert Image.open('shots/fp1.png').crop((0,60,340,420)).tobytes() != Image.open('shots/fp2.png').crop((0,60,340,420)).tobytes()
+    tool('camera'); body('Turn off').click(); pg.click('#camview'); step('first person')
     pg.click('#multi'); seek(0) if False else None
     t = pg.locator('#timeline').bounding_box(); seek(116)
     pg.mouse.click(t['x'] + 116, t['y'] + 24 + 14); assert pg.inner_text('#savePreset') != 'Save (0)'
