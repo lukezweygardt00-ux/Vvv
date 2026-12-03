@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<title>3D Animation Studio</title><link rel="stylesheet" href="style.css"></head>
+<body>
+<section id="home">
+  <header><img src="logo.svg" alt=""><h1>3D Animation <b>Studio</b></h1></header>
+  <button id="new" class="primary">+ Create New Project</button>
+  <p id="storage"></p>
+  <h2>Recent Projects</h2><div id="recent" class="row"></div>
+  <h2>All Projects</h2><div id="all" class="grid"></div>
+</section>
+<section id="editor" hidden>
+  <header><button id="back">Home</button><span id="title"></span><span id="status"></span><button id="save" class="primary">Save</button></header>
+  <div id="view"></div>
+  <p id="warn" hidden>Performance Warning: You have more than 5 3D models in your scene. This may affect performance on your device.</p>
+  <div id="models" class="row"></div>
+  <nav>
+    <button data-mode="translate">Move</button><button data-mode="rotate">Rotate</button><button data-mode="scale">Scale</button>
+    <button id="hide">Hide/Show</button><button id="dup">Duplicate</button><button id="ren">Rename</button><button id="del">Delete</button>
+    <button id="focus">Focus</button><button id="reset">Reset view</button>
+  </nav>
+  <label class="primary">Import model<input id="file" type="file" multiple hidden></label>
+</section>
+<script src="app.js"></script>
+</body></html>
