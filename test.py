@@ -139,7 +139,7 @@ with sync_playwright() as p:
     assert Image.open('shots/fp1.png').crop((0,60,340,420)).tobytes() != Image.open('shots/fp2.png').crop((0,60,340,420)).tobytes()
     tool('camera'); body('Turn off').click(); pg.click('#camview'); step('first person')
     pg.click('#multi'); seek(0) if False else None
-    t = pg.locator('#timeline').bounding_box(); seek(116)
+    seek(116); t = pg.locator('#timeline').bounding_box()
     pg.mouse.click(t['x'] + 116, t['y'] + 24 + 14); assert pg.inner_text('#savePreset') != 'Save (0)'
     pg.remove_listener('dialog', dialog); pg.once('dialog', lambda d: d.accept('Hop')); pg.click('#savePreset'); pg.on('dialog', dialog)
     pg.wait_for_selector('#panelBody button:has-text("Hop")'); step('save keyframe preset')
