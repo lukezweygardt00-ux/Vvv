@@ -13,6 +13,7 @@ import { meshes, countTris, simplify, restore } from './mesh.js';
 import { encode, deliver } from './export.js';
 import { icon } from './icons.js';
 import * as audio from './audio.js';
+import { PARTS, MOTIONS, detect, writeMotion } from './motions.js';
 import { PARTICLES, particles, updateParticles } from './sim.js';
 
 const $ = id => document.getElementById(id);
@@ -78,6 +79,7 @@ let bone = -1;
 let tool = '', tab = 'Transform', frame = 0, playing = false, camView = false, dirty = false, busy = false;
 let undo = [], redo = [], last = '', timer = 0, saving = Promise.resolve(), zoom = 4, scroll = 0, picked = null, clipboard = null;
 const expanded = new Set();
+let autoKey = false, motionLength = 4, travel = true;
 let selecting = null; placing = false;  // Set of 'channel@frame' while multi-selecting
 const presets = () => { try { return JSON.parse(localStorage.presets || '[]'); } catch { return []; } };
 const storePresets = list => { try { localStorage.presets = JSON.stringify(list); } catch { alert('Could not save the preset. Storage may be full.'); } };
@@ -116,7 +118,22 @@ function evaluate(f) {
 }
 // After a manual edit: properties that are already animated get a key at the playhead.
 function edited(chs) {
-  for (const ch of chs) if (S.tracks[ch]) setKey(S.tracks, ch, frame, channel(ch).get());
+  // With Auto on, a first change also records where it started, so it animates straight away.
+  const before = autoKey && last ? JSON.parse(last) : null;
+  for (const ch of chs) {
+    const c = channel(ch);
+    if (!c) continue;
+    const now = c.get();
+    if (!S.tracks[ch]) {
+      if (!before) continue;
+      const [kind, id, a, b] = ch.split('|');
+      const old = before.items.find(i => i.id === id);
+      const was = kind === 'cam' ? (id === 'fov' ? [before.shot.fov] : before.shot[id]) : kind === 'm' ? (a === 'visible' ? [+old.visible] : old[a]) : kind === 'b' ? old.bones[a][['position', 'quaternion', 'scale'].indexOf(b)] : [before.fx[id]?.[a] ?? now[0]];
+      if (JSON.stringify(was) === JSON.stringify(now)) continue;
+      if (frame > 0) setKey(S.tracks, ch, 0, was);
+    }
+    setKey(S.tracks, ch, frame, now);
+  }
   commit();
 }
 const targetChannels = () => {
@@ -688,6 +705,17 @@ function applyPreset(preset) {
   evaluate(frame); commit(); refresh();
 }
 
+// ---------- ready-made motions ----------
+const partsOf = it => ({ ...detect(it.bones), ...(S.parts?.[it.id] || {}) });
+function addMotion(it, kind) {
+  play(false);
+  const seconds = motionLength;
+  if (!writeMotion(S.tracks, it, partsOf(it), kind, { start: frame, seconds, fps: S.fps, travel })) return alert('I could not recognise any arms or legs. Open "Body parts" below and choose them yourself.');
+  it.clip = -1; it.mixer?.stopAllAction();
+  S.duration = Math.max(S.duration, Math.ceil(frame / S.fps + seconds));
+  evaluate(frame); commit(); tool = ''; refresh(); play(true);
+}
+
 // ---------- graph editor ----------
 function graph(chs) {
   if (!Array.isArray(chs)) chs = picked?.chs || targetChannels();
@@ -958,7 +986,24 @@ const panels = {
   },
   presets() {
     const list = presets();
-    return [h('p', { className: 'note' }, 'Tap Select above the timeline, tap diamonds, then Save. To use a preset, select a model, move the playhead and tap its name.'),
+    const rigged = items.filter(i => i.bones.length);
+    const it = rigged.find(i => i.id === sel) || rigged[0];
+    const parts = it && partsOf(it), count = it ? Object.values(parts).filter(i => i >= 0).length : 0;
+    const motion = it ? [
+      h('div', { className: 'chips' }, rigged.map(i => btn(i.name, () => { sel = i.id; bone = -1; refresh(); }, i === it ? 'on' : ''))),
+      h('p', { className: 'note' }, `Found ${count} body parts in ${it.name}. Tap one to add it at the playhead:`),
+      h('div', { className: 'chips' }, Object.keys(MOTIONS).map(k => btn(k, () => { sel = it.id; addMotion(it, k); }, 'accent')),
+        btn(travel ? 'Moves forward' : 'Stays in place', () => { travel = !travel; panel(); })),
+      field('Seconds', h('input', { type: 'number', min: 1, max: 60, value: motionLength, onchange: e => { motionLength = Math.max(1, Math.min(60, +e.target.value || 4)); } })),
+      btn(expanded.has('parts') ? 'Hide body parts' : 'Body parts (fix wrong ones)', () => { expanded.has('parts') ? expanded.delete('parts') : expanded.add('parts'); panel(); }, 'wide'),
+      ...(expanded.has('parts') ? Object.entries(PARTS).map(([key, label]) => field(label, (() => {
+        const s = h('select', { onchange: () => { ((S.parts ||= {})[it.id] ||= {})[key] = +s.value; commit(); panel(); } },
+          h('option', { value: -1 }, 'none'), it.bones.map((b, i) => h('option', { value: i }, b.name || 'bone ' + i)));
+        s.value = parts[key] ?? -1; return s;
+      })())) : [])
+    ] : [h('p', { className: 'note' }, 'Idle, Walk and Run need a rigged model. Import one first.')];
+    return [h('h4', {}, 'Ready-made'), ...motion, h('h4', {}, 'My saved keyframes'),
+      h('p', { className: 'note' }, 'Tap Select above the timeline, tap diamonds, then Save. To use a preset, select a model, move the playhead and tap its name.'),
       ...(list.length ? list.map(p => h('div', { className: 'chips' },
         btn(`${p.name} (${p.keys.length})`, () => applyPreset(p), 'accent'),
         btn('Delete', () => { if (confirm(`Delete preset "${p.name}"?`)) { storePresets(list.filter(x => x !== p)); panel(); } }, 'danger'))) : [h('p', { className: 'note' }, 'No presets yet.')])];
@@ -1301,7 +1346,7 @@ async function settings() {
 
 // ---------- wiring ----------
 document.querySelectorAll('[data-icon]').forEach(e => e.insertAdjacentHTML('afterbegin', icon(e.dataset.icon)));
-for (const [id, label] of [['import', 'Import'], ['particles', 'Particles'], ['presets', 'Presets'], ['object', 'Object'], ['pose', 'Pose'], ['camera', 'Camera'], ['effects', 'Effects'], ['sound', 'Sound'], ['background', 'Background'], ['lighting', 'Lighting'], ['text', 'Text'], ['unrender', 'UNRENDER'], ['settings', 'Settings']]) {
+for (const [id, label] of [['import', 'Import'], ['presets', 'Animations'], ['particles', 'Particles'], ['object', 'Object'], ['pose', 'Pose'], ['camera', 'Camera'], ['effects', 'Effects'], ['sound', 'Sound'], ['background', 'Background'], ['lighting', 'Lighting'], ['text', 'Text'], ['unrender', 'UNRENDER'], ['settings', 'Settings']]) {
   const b = btn(label, () => {
     tool = tool === id ? '' : id;
     if (tool === 'effects' && !S.fx[sel]) sel = Object.keys(S.fx)[0] || sel;
@@ -1327,6 +1372,7 @@ $('graph').onclick = () => graph();
 $('zoomIn').onclick = () => { zoom = Math.min(30, zoom * 1.5); drawTimeline(); };
 $('zoomOut').onclick = () => { zoom = Math.max(0.5, zoom / 1.5); drawTimeline(); };
 $('collapse').onclick = () => { $('editor').classList.toggle('slim'); drawTimeline(); };
+$('auto').onclick = () => { autoKey = !autoKey; $('auto').classList.toggle('on', autoKey); $('auto').textContent = autoKey ? 'Auto ●' : 'Auto'; };
 $('multi').onclick = toggleSelect;
 $('savePreset').onclick = savePreset;
 $('length').onclick = () => {

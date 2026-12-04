@@ -138,6 +138,7 @@ with sync_playwright() as p:
     seek(215); pg.wait_for_timeout(800); pg.screenshot(path='shots/fp2.png')
     assert Image.open('shots/fp1.png').crop((0,60,340,420)).tobytes() != Image.open('shots/fp2.png').crop((0,60,340,420)).tobytes()
     tool('camera'); body('Turn off').click(); pg.click('#camview'); step('first person')
+    tool('presets'); body('Walk').click(); pg.wait_for_timeout(800); pg.click('#play'); step('walk cycle')
     pg.click('#multi'); seek(0) if False else None
     seek(116); t = pg.locator('#timeline').bounding_box()
     pg.mouse.click(t['x'] + 116, t['y'] + 24 + 14); assert pg.inner_text('#savePreset') != 'Save (0)'
