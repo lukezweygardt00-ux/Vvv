@@ -1503,11 +1503,12 @@ class Char{
     const pel=P[0].body;const mv=_vA.copy(I.move);const mag=Math.min(1,mv.length());
     const fighting=this.state===CharStates.STAND||this.state===CharStates.STUMBLE;
     // speed
-    const wk=1.5,rn=this.isPlayer?3.6:3.4;let maxSp=I.run?rn:wk*(.55+.45*mag);
+    const wk=this.isPlayer?2.1:1.5,rn=this.isPlayer?4:3.4;let maxSp=I.run?rn:wk*(.55+.45*mag);
     const injured=(!this.parts[PN.shinL].alive||!this.parts[PN.shinR].alive||this.parts[PN.footL].broken||this.parts[PN.footR].broken);
     maxSp*=(this.P.speed||1)*(.55+.45*this.stamina/100)*(this.state===CharStates.STUMBLE?.8:1);if(this.isPlayer)maxSp*=1/(this.P.speed||1)*(1+(this.steroid>0?.12:0));
     const target=mag>.05?mv.normalize().multiplyScalar(maxSp*Math.min(1,mag*1.2)):mv.set(0,0,0);
-    const ac=this.vDes;ac.x+=(target.x-ac.x)*Math.min(1,dt*(mag>.05?1.7:4));ac.z+=(target.z-ac.z)*Math.min(1,dt*(mag>.05?1.7:4));
+    const ac=this.vDes,rate=this.isPlayer?(mag>.05?11:14):(mag>.05?4:6);ac.x+=(target.x-ac.x)*Math.min(1,dt*rate);ac.z+=(target.z-ac.z)*Math.min(1,dt*rate);
+    if(this.vrVel)ac.copy(this.vrVel);
     const spd=Math.hypot(ac.x,ac.z);this.speedNorm=sat(spd/4.4);
     // facing
     let yawT=this.yaw;if(I.face!==null&&I.face!==undefined)yawT=I.face;else if(spd>.3)yawT=Math.atan2(ac.x,ac.z);
@@ -1700,7 +1701,7 @@ class Char{
       const hT=gy+this.standH*(1-.3*this.crouch)+(this.stand_extra||0)-.015+(this.jumpY||0);
       pel.position.y+=(hT-pel.position.y)*Math.min(1,dt*18);if(this.airT>0)pel.position.y=hT;
       this.keepClear(pel.position);
-      const k=Math.min(1,dt*7);pel.velocity.x+=(this.vDes.x-pel.velocity.x)*k;pel.velocity.z+=(this.vDes.z-pel.velocity.z)*k;pel.velocity.y=0;
+      const k=Math.min(1,dt*(this.isPlayer?25:10));pel.velocity.x+=(this.vDes.x-pel.velocity.x)*k;pel.velocity.z+=(this.vDes.z-pel.velocity.z)*k;pel.velocity.y=0;
       this.applyMotors(dt);return}
     // jumping timers
     if(this.airT>0){this.airT-=dt;if(this.airT<=0){}}
@@ -2083,7 +2084,7 @@ function shootChar(ch,part,point,dir,o){
     if(part.i===PN.head&&o.close){obliterateHead(ch,point,dir);return}
     if(o.close&&part.i>=PN.uArmL&&part.i!==PN.chest&&part.i!==PN.spine&&part.i!==PN.pelvis&&Math.random()<.6)severPart(ch,part.i===PN.handL||part.i===PN.handR?part.i:(CHILDREN[part.i][0]>=0?part.i:part.i),{point});}
   if(part.i===PN.head&&(type==='bullet'||type==='ak'||type==='pistol')&&part.hp<=0)ch.kill('headshot');
-  if(part.i===PN.chest||part.i===PN.spine){ch.chestHits=(ch.chestHits||0)+1;if(dmg>18&&ch.chestHits>=4&&!ch.torsoOpen)openTorso(ch,point,dir)}
+  if(part.i===PN.chest||part.i===PN.spine){ch.chestDmg=(ch.chestDmg||0)+dmg*(type==='slash'||type==='stab'?2.2:1);if(ch.chestDmg>60&&!ch.torsoOpen&&!ch.isPlayer)openTorso(ch,point,dir)}
   if(ch.health<=0&&ch.alive)ch.kill('trauma');
   ch.wounds++;
 }
@@ -2243,14 +2244,39 @@ function obliterateHead(ch,point,dir){
   Audio.explosion(c);Audio.crack(1,c);FX.shake=Math.min(1,FX.shake+.3);ch.kill('obliterated');
 }
 /* ---------- organs / torso trauma ---------- */
+/* smooth, wet-looking, high-detail organ meshes */
+const _organCache={};
+function organSkin(color){return _organCache[color]||(_organCache[color]=new THREE.MeshPhysicalMaterial({color,roughness:.32,clearcoat:1,clearcoatRoughness:.18,vertexColors:true}))}
+function lumpy(geo,amp,freq){
+  const p=geo.attributes.position,col=new Float32Array(p.count*3),v=new V3();
+  for(let i=0;i<p.count;i++){v.fromBufferAttribute(p,i);
+    const n=Math.sin(v.x*freq+v.y*freq*.7)*Math.sin(v.y*freq*1.3+v.z*freq*.9)*Math.sin(v.z*freq*1.1+v.x*freq*.5);
+    const fine=Math.sin(v.x*freq*4.1)*Math.sin(v.y*freq*3.7)*Math.sin(v.z*freq*4.3);
+    v.multiplyScalar(1+n*amp+fine*amp*.25);p.setXYZ(i,v.x,v.y,v.z);
+    const shade=clamp(.9+n*.35+fine*.18,.55,1.12);col[i*3]=shade;col[i*3+1]=shade*(.94+n*.08);col[i*3+2]=shade*(.94+n*.06)}
+  geo.setAttribute('color',new THREE.BufferAttribute(col,3));geo.computeVertexNormals();return geo;
+}
+function gutTube(points,r){
+  const curve=new THREE.CatmullRomCurve3(points),seg=360,rad=18,geo=new THREE.TubeGeometry(curve,seg,r,rad,false);
+  const p=geo.attributes.position,col=new Float32Array(p.count*3),c=new V3(),v=new V3();
+  for(let i=0;i<=seg;i++){curve.getPointAt(i/seg,c);const fold=1+.13*Math.sin(i*.85)+.05*Math.sin(i*2.3);
+    for(let j=0;j<=rad;j++){const k=i*(rad+1)+j;v.fromBufferAttribute(p,k).sub(c).multiplyScalar(fold).add(c);p.setXYZ(k,v.x,v.y,v.z);
+      const sh=.82+.2*Math.sin(i*.85)+(Math.sin(j*2.1+i*.31)>.93?-.28:0);col[k*3]=sh;col[k*3+1]=sh*.9;col[k*3+2]=sh*.9}}
+  geo.setAttribute('color',new THREE.BufferAttribute(col,3));geo.computeVertexNormals();
+  const g=new THREE.Group();g.add(new THREE.Mesh(geo,organSkin(0xd08a86)));
+  for(const t of [0,1]){const cap=new THREE.Mesh(lumpy(new THREE.SphereGeometry(r,18,12),.05,200),organSkin(0xd08a86));cap.position.copy(curve.getPointAt(t));g.add(cap)}
+  return g;
+}
 function organMesh(type){
-  const g=new THREE.Group();let m;
-  if(type==='heart'){m=new THREE.Mesh(new THREE.SphereGeometry(.045,14,10),ORGAN_MAT(0x8a0b16));m.scale.set(1,1.2,.9);g.add(m);for(const [x,y] of [[-.015,.05],[.015,.055]]){const v=new THREE.Mesh(new THREE.CylinderGeometry(.007,.009,.04,8),ORGAN_MAT(0xb02030));v.position.set(x,y,0);g.add(v)}}
-  else if(type==='lung'){const geo=new THREE.SphereGeometry(.075,14,10);geo.scale(.7,1.5,.8);m=new THREE.Mesh(geo,ORGAN_MAT(0xc57a86));g.add(m)}
-  else if(type==='stomach'){const geo=new THREE.SphereGeometry(.07,14,10);geo.scale(1.3,.8,.8);m=new THREE.Mesh(geo,ORGAN_MAT(0xcf8d7a));g.add(m)}
-  else if(type==='liver'){const geo=new THREE.SphereGeometry(.08,12,8);geo.scale(1.5,.6,.9);m=new THREE.Mesh(geo,ORGAN_MAT(0x5a1810));g.add(m)}
-  else if(type==='intestine'){const curve=new THREE.CatmullRomCurve3(Array.from({length:22},(_,i)=>new V3(Math.sin(i*1.3)*.07,(i-11)*.012,Math.cos(i*1.7)*.07)));m=new THREE.Mesh(new THREE.TubeGeometry(curve,60,.017,8,false),ORGAN_MAT(0xd8928a));g.add(m)}
-  else if(type==='brain'){const geo=new THREE.IcosahedronGeometry(.075,3);const p=geo.attributes.position;for(let i=0;i<p.count;i++){const x=p.getX(i),y=p.getY(i),z=p.getZ(i);const n=Math.sin(x*70)*Math.sin(y*65+1)*Math.sin(z*60+2);const s=1+n*.07;p.setXYZ(i,x*s*1.1,y*s*.85,z*s*1.25)}geo.computeVertexNormals();m=new THREE.Mesh(geo,ORGAN_MAT(0xd9a0a0));g.add(m)}
+  const g=new THREE.Group();
+  const blob=(r,sx,sy,sz,color,amp,freq)=>{const geo=new THREE.SphereGeometry(r,64,48);geo.scale(sx,sy,sz);const m=new THREE.Mesh(lumpy(geo,amp,freq),organSkin(color));g.add(m);return m};
+  const vessel=(pts,r,color)=>{const geo=new THREE.TubeGeometry(new THREE.CatmullRomCurve3(pts.map(a=>new V3(...a))),32,r,10,false);g.add(new THREE.Mesh(lumpy(geo,0,1),organSkin(color)))};
+  if(type==='heart'){blob(.045,1,1.2,.9,0x8a0b16,.07,90);vessel([[-.012,.03,0],[-.02,.065,.005],[-.045,.075,0]],.009,0xb02030);vessel([[.012,.035,0],[.016,.07,0],[.04,.08,-.01]],.008,0x5a2a66);vessel([[.004,.045,.035],[-.012,.01,.045],[.006,-.035,.036]],.0028,0x5a2a66)}
+  else if(type==='lung'){blob(.072,.7,1.5,.8,0xc57a86,.07,70);vessel([[0,.1,0],[-.01,.13,0],[-.035,.14,0]],.01,0xd8b0a8)}
+  else if(type==='stomach'){blob(.062,1.3,.8,.8,0xcf8d7a,.09,55);vessel([[.06,.01,0],[.09,.045,0],[.08,.08,0]],.014,0xcf8d7a)}
+  else if(type==='liver'){blob(.075,1.5,.58,.9,0x5a1810,.1,45)}
+  else if(type==='intestine'){g.add(gutTube(Array.from({length:30},(_,i)=>new V3(Math.sin(i*1.25)*.07,(i-15)*.0075+Math.sin(i*2.1)*.012,Math.cos(i*1.6)*.055)),.017))}
+  else if(type==='brain'){blob(.075,1.1,.85,1.25,0xd9a0a0,.09,110)}
   g.traverse(o=>{if(o.isMesh)o.castShadow=true});return g;
 }
 function spawnOrgan(type,pos,vel){
@@ -2261,15 +2287,42 @@ function spawnOrgan(type,pos,vel){
   pc.sync=()=>{g.position.copy(b.position);g.quaternion.copy(b.quaternion);if(b.position.y<.12&&b.velocity.length()>.3&&Math.random()<.3){stampFloorLine(b.position.x,b.position.z,.05)}};
   registerPiece(pc);if(type!=='brain'||true){bloodBurst(pos,6,2)}return pc;
 }
+/* cuts a real hole in the front of the torso skin and shows ribs and organs inside */
 function openTorso(ch,point,dir){
-  if(ch.torsoOpen)return;ch.torsoOpen=true;const C=ch.parts[PN.chest];if(!C.body)return;
-  const c=bp(C.body,new V3());
-  const hole=new THREE.Mesh(new THREE.CircleGeometry(.08,12),new THREE.MeshStandardMaterial({color:0x4a0008,roughness:.3,side:THREE.DoubleSide,polygonOffset:true,polygonOffsetFactor:-5}));
-  attachTo(ch,PN.chest,hole,worldToLocal(C,point).sub(C.center.clone().multiplyScalar(0)).sub(new V3(0,0,0)).add(new V3(0,0,0)).sub(new V3(0,0,0)).sub(C.center).add(C.center).sub(C.center).add(C.center).sub(C.center),new Q4().setFromUnitVectors(AZ,dir.clone().multiplyScalar(-1)));
-  const types=['heart','lung','lung','stomach','liver','intestine'];
-  types.forEach((t,i)=>setTimeout(()=>{if(!ch.removed)spawnOrgan(t,c.clone().add(new V3(rnd(-.1,.1),rnd(-.1,.15),rnd(-.1,.1))).addScaledVector(dir,.1),dir.clone().multiplyScalar(rnd(1,3)).add(new V3(rnd(-1,1),rnd(.5,2),rnd(-1,1))))},i*120));
-  ch.addBleeder(PN.chest,worldToLocal(C,point),dir.clone().multiplyScalar(-1),2,true,50);bloodBurst(point,60,7);Audio.tear(1.1,point);
-  ch.health-=40;if(ch.alive)setTimeout(()=>ch.kill('evisceration'),1500);
+  if(ch.torsoOpen)return;const C=ch.parts[PN.chest],Sp=ch.parts[PN.spine];if(!C.body||!Sp.body)return;ch.torsoOpen=true;
+  const y0=Sp.center.y-.09,y1=C.center.y+.07,cy=(y0+y1)/2,hh=(y1-y0)/2,hw=.115;
+  const pos=ch.model.geo.attributes.position,idx=ch.model.geo.index.array,m=new V3(),t3=new V3();let front=-1e9;
+  for(let t=0;t<ch.triCount;t++){const d=ch.model.tDom[t];if(d!==PN.chest&&d!==PN.spine&&d!==PN.pelvis)continue;
+    m.set(0,0,0);for(let k=0;k<3;k++)m.add(t3.fromBufferAttribute(pos,idx[t*3+k]));m.multiplyScalar(1/3);
+    const ex=m.x/hw,ey=(m.y-cy)/hh,ragged=1+.14*Math.sin(m.x*140)*Math.sin(m.y*110);
+    if(ex*ex+ey*ey<ragged&&m.z>C.center.z+.01){ch.triAlive[t]=0;front=Math.max(front,m.z)}}
+  ch.rebuildIndex();if(front<-1e8)front=C.center.z+.12;
+  const depth=Math.max(.09,front-C.center.z+.02),zc=front-depth;
+  const put=(pi,obj,x,y,z,rx=0,ry=0,rz=0)=>attachTo(ch,pi,obj,new V3(x,y,z).sub(ch.parts[pi].center),new Q4().setFromEuler(new THREE.Euler(rx,ry,rz)));
+  const flesh=new THREE.MeshPhysicalMaterial({color:0x5c070d,roughness:.35,clearcoat:.8,side:THREE.DoubleSide,vertexColors:true});
+  /* back wall of the cavity, split so it bends with the spine */
+  for(const [pi,ya,hy] of [[PN.chest,cy+hh*.45,hh*.62],[PN.spine,cy-hh*.45,hh*.62]]){
+    const geo=new THREE.SphereGeometry(1,48,32,Math.PI,Math.PI);geo.scale(hw*1.08,hy,depth*.8);const wall=new THREE.Mesh(lumpy(geo,.06,60),flesh);put(pi,wall,0,ya,zc+depth*.35)}
+  /* torn rim */
+  const rim=Array.from({length:40},(_,i)=>{const a=i/40*TAU,j=1+.07*Math.sin(i*2.7);return new V3(Math.cos(a)*hw*j,Math.sin(a)*hh*j,-Math.abs(Math.cos(a))*.03+.004*Math.sin(i*4.1))});
+  const rimGeo=new THREE.TubeGeometry(new THREE.CatmullRomCurve3(rim,true),240,.008,10,true);
+  put(PN.chest,new THREE.Mesh(lumpy(rimGeo,.04,120),organSkin(0x8e1a1c)),0,cy,front-.012);
+  /* ribs */
+  const rib=new THREE.MeshStandardMaterial({color:0xd9cdb8,roughness:.45});
+  for(let i=0;i<4;i++)for(const side of [-1,1]){const y=y1-.025-i*.034;
+    const curve=new THREE.CatmullRomCurve3([new V3(side*.105,.012,-.05),new V3(side*.08,0,-.012),new V3(side*.045,-.008,0),new V3(side*.016,-.012,-.004)]);
+    put(PN.chest,new THREE.Mesh(new THREE.TubeGeometry(curve,32,.0062,10,false),rib),0,y,front-.026)}
+  /* organs that stay inside */
+  const inside=(pi,type,x,y,z,sc,rz=0)=>{const o=organMesh(type);o.scale.setScalar(sc);put(pi,o,x,y,z,0,0,rz)};
+  inside(PN.chest,'lung',.055,y1-.085,zc+.04,.72);inside(PN.chest,'lung',-.055,y1-.085,zc+.04,.72);
+  inside(PN.chest,'heart',.016,y1-.1,front-.065,.85,.35);inside(PN.spine,'liver',-.035,cy-.025,front-.07,.7,-.15);
+  inside(PN.spine,'stomach',.045,cy-.05,front-.07,.62,.2);inside(PN.spine,'intestine',0,y0+.075,front-.065,.95);
+  /* a loop of gut spills out */
+  const out=Sp.body?partWorld(Sp,new V3(0,y0+.04,front).sub(Sp.center)):bp(C.body,new V3());
+  const fwdW=new V3(0,0,1).applyQuaternion(bq(C.body,new Q4()));
+  spawnOrgan('intestine',out.clone().addScaledVector(fwdW,.08),fwdW.clone().multiplyScalar(1.1));
+  ch.addBleeder(PN.chest,new V3(0,cy,front).sub(C.center),fwdW.clone(),2,true,50);bloodBurst(point,50,6);Audio.tear(1.1,point);
+  ch.health-=40;if(ch.alive)setTimeout(()=>{if(!ch.removed&&ch.alive)ch.kill('evisceration')},1500);
 }
 /* ---------- explosions vs characters ---------- */
 function explodeChars(pos,R,power){
@@ -2533,10 +2586,10 @@ function updateGrab(dt){
     const root=limbRoot(part.i),isHead=part.i===PN.head,isNeck=part.i===PN.chest&&false;
     const rippable=root>=0||isHead;
     if(rippable&&grabber.char.parts[part.i].body){
-      if(P.steroid<=0){hint('TOO WEAK — INJECT STEROIDS TO RIP');}
+      if(false){}
       else{
         const stretch=wp.distanceTo(tgt);const mvBack=Math.max(0,-(INPUT.joy.y));
-        grabber.T+=dt*(.32+mvBack*.5+Math.min(.4,stretch));
+        grabber.T+=dt*(.32+mvBack*.5+Math.min(.4,stretch))*(P.steroid>0?2.2:1);
         $('tension').classList.add('show');$('tension').firstElementChild.style.width=Math.min(100,grabber.T*100)+'%';
         hint('STRAIN… HOLD!');
         P.straining=true;
@@ -2553,9 +2606,7 @@ function updateGrab(dt){
         grabber.char.doScream(1.2,1.5);
         if(grabber.T>=1){
           grabber.T=0;grabber.strands.forEach(s=>s.visible=false);const dir=_v1.clone().negate();const chr=grabber.char;
-          if(isHead){const pc=decapitate(chr,wp);grabber.release();if(pc){regrabPiece(pc)}}
-          else if(part.stage>=1||chr.parts[root].stage>=1){const pc=extractBone(chr,root);grabber.release();if(pc)regrabPiece(pc)}
-          else{const pc=degloveLimb(chr,root,dir);grabber.release();if(pc)regrabPiece(pc)}
+          const pc=isHead?decapitate(chr,wp):severPart(chr,part.i,{point:wp});grabber.release();if(pc)regrabPiece(pc);
         }
       }
     }else hint('');
@@ -3097,7 +3148,7 @@ const VR=(()=>{
   const hands=[mkHand(0),mkHand(1)];
   /* holsters: offsets from the head in body space (x = player's left) */
   const holsters=[{n:'RIGHT HIP',o:[-.24,-.68,.02],id:'pistol'},{n:'LEFT HIP',o:[.24,-.68,.02],id:'knife'},{n:'RIGHT SHOULDER',o:[-.2,-.12,-.18],id:'shotgun'},{n:'LEFT SHOULDER',o:[.2,-.12,-.18],id:'bat'}];
-  const headW=new V3(),headQ=new Q4();let headYaw=Math.PI;
+  const headW=new V3(),headQ=new Q4();let headYaw=Math.PI,body=null,bodyChar=null,prevLocal=null;const vel=new V3();
   const wdef=id=>WEAPONS.find(w=>w.id===id);
   const LEN={fists:.04,knife:.24,bat:.72,hammer:.36,pistol:.18,ak:.5,shotgun:.4};
   function pulse(h,a=.5,ms=40){const g=h.src&&h.src.gamepad;const hp=g&&g.hapticActuators&&g.hapticActuators[0];if(hp&&hp.pulse)hp.pulse(a,ms)}
@@ -3163,7 +3214,7 @@ const VR=(()=>{
     ses.addEventListener('end',exit);
   }
   function exit(){
-    on=false;reset();panel.m.visible=hud.m.visible=laser.visible=false;
+    on=false;body=null;if(P.ch)P.ch.vrVel=null;reset();panel.m.visible=hud.m.visible=laser.visible=false;
     scene.add(camera);rig.position.set(0,0,0);rig.rotation.set(0,0,0);camera.near=.1;camera.fov=68;camera.updateProjectionMatrix();
     CAM.mode='tp';CAM.posInit=CAM.eyeInit=false;if(P.ch)P.ch.hideHead=false;setWeapon(P.wi);show('hud',true);$('vrBtn').style.display='';updatePointScale();
   }
@@ -3185,6 +3236,33 @@ const VR=(()=>{
     const cons=new CANNON.PointToPointConstraint(h.anchor,new CANNON.Vec3(0,0,0),b,new CANNON.Vec3(lp.x,lp.y,lp.z),base*(P.steroid>0?3:1));
     world.addConstraint(cons);b.wakeUp();
     h.held={b,lp,cons,rel:h.quat.clone().invert().multiply(q)};pulse(h,.6,40);
+  }
+  /* pull hands apart (or yank hard) to rip; torso pulled apart tears the chest open */
+  function ripping(dt){
+    const torso=i=>i===PN.pelvis||i===PN.spine||i===PN.chest;
+    for(const h of hands){const k=h.held;if(!k||!k.b.userData.char||!k.b.userData.part){h.tension=0;continue}
+      const c=k.b.userData.char,part=k.b.userData.part,o=hands[1-h.i];
+      const grip=k.lp.clone().applyQuaternion(bq(k.b,new Q4())).add(bp(k.b,new V3()));
+      const two=o.held&&o.held.b.userData.char===c&&o.held.b!==k.b;
+      const spread=two?h.pos.distanceTo(o.pos)-k.spread0:0;
+      if(two&&k.spread0===undefined)k.spread0=h.pos.distanceTo(o.pos);
+      if(!two)k.spread0=undefined;
+      const oTorso=two&&torso(o.held.b.userData.part.i);
+      const pulling=(two&&spread>.25)||grip.distanceTo(h.pos)>.32;
+      const canTear=!torso(part.i)||(two&&oTorso);
+      h.tension=pulling&&canTear?(h.tension||0)+dt:Math.max(0,(h.tension||0)-dt*2);
+      /* one-handed: a sharp yank away from the body rips the limb */
+      k.age=(k.age||0)+dt;
+      if(!torso(part.i)&&k.age>.15&&h.vel&&h.vel.length()>(P.steroid>0?1.6:2.6)&&c.parts[PN.chest].body&&h.vel.dot(grip.clone().sub(bp(c.parts[PN.chest].body,new V3())).normalize())>h.vel.length()*.45)h.tension=1;
+      if(h.tension>0){pulse(h,Math.min(1,.2+h.tension*2),30);if(Math.random()<dt*10)bloodSpray(grip,UP,2,2,1)}
+      if(h.tension<(P.steroid>0?.12:.4))continue;
+      h.tension=0;
+      if(torso(part.i)){openTorso(c,grip,headW.clone().sub(grip).setY(0).normalize().negate());drop(h);drop(o);continue}
+      drop(h);if(two)drop(o);
+      const pc=part.i===PN.head?decapitate(c,grip):severPart(c,part.i,{point:grip});
+      if(pc&&pc.body)grabBody(h,pc.body);
+      pulse(h,1,150);
+    }
   }
   /* runs before every physics step */
   grabber.pre=dt=>{
@@ -3289,11 +3367,17 @@ const VR=(()=>{
     const off=local.clone().setY(0).applyAxisAngle(UP,yaw);
     const pel=ch.parts[0].body.position;
     if(alive&&ch.animated){
-      /* physical (room-scale or leaning) head motion moves the body too */
-      if(ready&&update.prev&&update.prevChar===ch){const d=local.clone().sub(update.prev).setY(0).applyAxisAngle(UP,yaw);if(d.length()<.3){pel.x+=d.x;pel.z+=d.z;ch.keepClear(pel)}}
-      rig.position.x=pel.x+f.x*.1-off.x;rig.position.z=pel.z+f.z*.1-off.z;
-    }
-    update.prev=local.clone();update.prevChar=ch;
+      if(!body||bodyChar!==ch){body=new V3(pel.x+f.x*.1,0,pel.z+f.z*.1);bodyChar=ch;vel.set(0,0,0);prevLocal=null}
+      let m=Math.hypot(mx,my);const speed=run?3.8:2.3;const k_=m>.15?Math.min(1,(m-.15)/.8)*speed/m:0;
+      const want=new V3().addScaledVector(f,-my*k_).addScaledVector(r,mx*k_);
+      vel.lerp(want,1-Math.exp(-dt*16));if(vel.lengthSq()<.0004)vel.set(0,0,0);
+      body.addScaledVector(vel,dt);
+      if(prevLocal){const d=local.clone().sub(prevLocal).setY(0).applyAxisAngle(UP,yaw);if(d.length()<.3)body.add(d)}
+      ch.keepClear(body);
+      pel.x=body.x-f.x*.1;pel.z=body.z-f.z*.1;ch.parts[0].body.velocity.set(vel.x,0,vel.z);ch.vrVel=vel;
+      rig.position.x=body.x-off.x;rig.position.z=body.z-off.z;
+    }else{body=null;ch.vrVel=null}
+    prevLocal=local.clone();
     rig.position.y=offY-(S_.seated?sitCrouch*.5:0);
     rig.updateMatrixWorld(true);
     headW.copy(local).applyMatrix4(rig.matrixWorld);
@@ -3314,6 +3398,7 @@ const VR=(()=>{
       }
     }else if(!alive){for(const h of hands){drop(h);h.support=false}}
     for(const h of hands)h.btn=h.now;
+    if(alive)ripping(dt);
     if(P.reloadT>0&&P.vrReload){P.wi=WEAPONS.indexOf(P.vrReload);P.reloadT-=dt;if(P.reloadT<=0){P.reloadT=0;finishReload()}}
     P.pump=Math.max(0,P.pump-dt);
     if(P.steroid>0)P.steroid=Math.max(0,P.steroid-dt);

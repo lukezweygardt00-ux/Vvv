@@ -19,6 +19,7 @@ WebXR needs HTTPS, so opening the file from storage will not show VR.
 | Grab, hold, throw | Grip (release to drop or throw) |
 | Draw / holster | Grip at hip or behind shoulder / release there |
 | Two-hand a long gun | Grip near its front with the other hand |
+| Rip a limb or head | Grab it and yank sharply, or grab with both hands and pull apart |
 | Shoot | Trigger |
 | Punch / swing | Move the hand or weapon fast |
 | Menu | B or Y (point and pull right trigger) |
@@ -26,6 +27,6 @@ WebXR needs HTTPS, so opening the file from storage will not show VR.
 The menu has sitting/standing, reset height, turn style, spawn NPC, steroids, clean, reset, exit.
 
 ## Not in VR yet
-Sawing, the syringe animation, and ripping limbs.
+Sawing and the syringe animation.
 
 The earlier 3D Animation Studio project is on the `backup-3d-animation-studio` branch.
