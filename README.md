@@ -1,17 +1,31 @@
-# 3D Animation Studio
+# Gore Box Simulator (flat + VR)
 
-Mobile 3D animation app (three.js in a Capacitor Android shell).
+18+ fictional violence sandbox. Single file: `index.html`.
 
-## Get the APK
-Open the **Actions** tab, pick the latest successful **Build APK** run, and download `3d-animation-studio-apk`.
+## Play in VR (Quest)
+WebXR needs HTTPS, so opening the file from storage will not show VR.
+1. On GitHub: Settings > Pages > Deploy from a branch > `main` / `(root)`.
+2. Wait for it to publish, open the Pages address in the headset browser.
+3. Accept the warning, then press **ENTER VR**.
 
-This is a debug build. The build keeps its signing key in the Actions cache so updates can install over each other, but GitHub drops caches unused for 7 days. If an update refuses to install, uninstalling deletes saved projects.
+## VR controls
+| Action | Control |
+|---|---|
+| Move / sprint | Left stick / click it |
+| Turn | Right stick left or right (snap or smooth) |
+| Crouch (sitting mode) | Right stick down, up to stand |
+| Jump | A |
+| Reload | A (while holding a gun) or X |
+| Grab, hold, throw | Grip (release to drop or throw) |
+| Draw / holster | Grip at hip or behind shoulder / release there |
+| Two-hand a long gun | Grip near its front with the other hand |
+| Shoot | Trigger |
+| Punch / swing | Move the hand or weapon fast |
+| Menu | B or Y (point and pull right trigger) |
 
-## Features
-Project library with autosave, GLB/GLTF/OBJ and image import, bone posing, keyframes and Bezier graphs, camera animation, screen effects, lighting, backgrounds, text, UNRENDER preview geometry, MP4 export with sound effects, keyframe presets, particles and a first-person camera, ready-made Idle/Walk/Run and auto-keying.
+The menu has sitting/standing, reset height, turn style, spawn NPC, steroids, clean, reset, exit.
 
-## Not done yet
-Import thumbnails, replacing textures, voice recording, FBX, Draco/KTX2-compressed GLB. Not yet tested on a real phone.
+## Not in VR yet
+Sawing, the syringe animation, and ripping limbs.
 
-## Develop
-`npm ci && npm run build && python3 test.py`
+The earlier 3D Animation Studio project is on the `backup-3d-animation-studio` branch.
