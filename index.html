@@ -970,6 +970,50 @@ const RIGRAW={
 const SHAPES={ // half-thickness per part (metres)
   pelvis:[.155,.095],spine:[.145,.09],chest:[.17,.1],head:[.105],uArm:[.05],lArm:[.04],hand:[.032],thigh:[.088],shin:[.058],foot:[.045,.04]};
 
+/* ---------- hand rig (player model): 5 fingers x 3 bones per hand ---------- */
+// hand-local coords: a = wrist->fingers, b = toward thumb, c = out of the palm. Points are [a,b,c].
+const FINGERS=[
+  {pts:[[.030,.035,.012],[.070,.078,.028],[.100,.105,.042],[.132,.130,.056]],max:[.6,.85,.95]}, // thumb
+  {pts:[[.112,.090,-.008],[.148,.101,-.007],[.174,.108,-.005],[.202,.113,.006]],max:[1.4,1.65,1.1]}, // index
+  {pts:[[.116,.066,-.008],[.160,.078,-.008],[.192,.085,-.006],[.228,.092,-.003]],max:[1.45,1.65,1.1]}, // middle
+  {pts:[[.116,.040,-.008],[.160,.045,-.008],[.192,.049,-.006],[.230,.053,-.002]],max:[1.45,1.65,1.1]}, // ring
+  {pts:[[.114,.015,-.008],[.157,.022,-.008],[.190,.027,-.006],[.229,.033,-.002]],max:[1.45,1.65,1.1]}  // pinky
+];
+function rigHands(rig,p,si,sw,vDom){
+  const bones=[],palm=[];const q=new V3();let next=NP;
+  for(let a=0;a<2;a++){
+    const hp=rig.parts[a?PN.handR:PN.handL],fore=a?PN.lArmR:PN.lArmL,hi=hp.i,J=hp.joint;
+    const u=hp.dir.clone().normalize(),v=new V3(0,0,1);v.addScaledVector(u,-v.dot(u)).normalize();const n=u.clone().cross(v);if(a)n.negate();
+    palm.push(n.clone());
+    const world=c=>J.clone().addScaledVector(u,c[0]).addScaledVector(v,c[1]).addScaledVector(n,c[2]);
+    const chains=FINGERS.map((F,f)=>{const pts=F.pts.map(world);const d=pts[3].clone().sub(pts[0]).normalize();
+      const toward=f===0?v.clone().multiplyScalar(-.95).addScaledVector(n,.33).normalize():n;const axis=d.clone().cross(toward).normalize();
+      const ids=[0,1,2].map(k=>{bones.push({a,f,k,parent:k?next+k-1:hi,pos:pts[k],axis,max:F.max[k]});return next+k});next+=3;
+      const L=[0,pts[0].distanceTo(pts[1])];L.push(L[1]+pts[1].distanceTo(pts[2]));return {pts,ids,L}});
+    const palmSegs=FINGERS.map(F=>[world([0,.005,0]),world(F.pts[0])]);
+    for(let i=0;i<p.count;i++){
+      const d0=vDom[i];if(d0!==hi&&d0!==fore)continue;
+      q.fromBufferAttribute(p,i).sub(J);const A=q.dot(u),B=q.dot(v),C=q.dot(n);
+      if(A<-.008||A>.26||Math.abs(B-.04)>.13||C<-.07||C>.1)continue;
+      q.add(J);
+      const handW=smooth(sat((A+.008)/.04));if(handW<.02)continue;
+      let pd=1e9;for(const [x,y] of palmSegs)pd=Math.min(pd,segDist(q,x,y));
+      let best=null,bd=1e9,bs=0;
+      chains.forEach((ch,f)=>{for(let k=0;k<3;k++){const x=ch.pts[k],ab=ch.pts[k+1].clone().sub(x);const len=ab.length();let t=q.clone().sub(x).dot(ab)/(len*len);
+          const tc=clamp(t,0,1);const d=q.distanceTo(x.clone().addScaledVector(ab,tc));
+          if(d<bd){bd=d;best=f;bs=ch.L[k]+((k===0?Math.min(t,1):tc))*len}}});
+      let w0=hi,w1=hi,t=0;
+      const isFinger=best===0?bd<pd*1.15:A>.1;
+      if(isFinger){const ch=chains[best],seq=[hi,...ch.ids],bnd=[ch.L[0],ch.L[1],ch.L[2]],half=.013;
+        let k=0;while(k<3&&bs>bnd[k]+half)k++;
+        if(k<3&&bs>bnd[k]-half){w0=seq[k];w1=seq[k+1];t=smooth(sat((bs-bnd[k]+half)/(2*half)))}else w0=w1=seq[k]}
+      if(handW<1){ // wrist: blend with the forearm
+        si.set([hi,fore,0,0],i*4);sw.set([handW,1-handW,0,0],i*4);vDom[i]=handW>.5?hi:fore}
+      else{si.set([w0,w1,0,0],i*4);sw.set([1-t,t,0,0],i*4);vDom[i]=hi}
+    }
+  }
+  return {bones,palm};
+}
 function makeRig(name){
   const R=RIGRAW[name];const T=(a,s=1)=>new V3(a[0]*s*SC,(a[1]-R.ymin)*SC,a[2]*SC);
   const J={hipC:new V3(0,(R.hip[1]-R.ymin)*SC,R.hip[2]*SC),spine:T(R.spine),chest:T(R.chest),neck:T(R.neck),top:T(R.top),headC:T(R.headC)};
@@ -1050,6 +1094,19 @@ async function loadModel(name){
     for(let k=0;k<4;k++){si[i*4+k]=best[k]<0?0:best[k];sw[i*4+k]=best[k]<0?0:bw[k]/sum}
     vDom[i]=best[0];
   }
+  // everything from the chin up moves with the head only (auto weights tied chin and lips to the chest)
+  {const hb=rig.parts[PN.head],full=name==='npc'?chinY-.004:hb.joint.y+.05;
+    for(let i=0;i<n;i++){tmp.fromBufferAttribute(p,i);if(Math.abs(tmp.x)>.12)continue;
+      const h=smooth(sat((tmp.y-(full-.035))/.035));if(h<=0)continue;
+      let slot=-1,old=0;for(let k=0;k<4;k++)if(si[i*4+k]===PN.head&&sw[i*4+k]>0){slot=k;old=sw[i*4+k];break}
+      if(slot<0){slot=3;sw[i*4+3]=0;si[i*4+3]=PN.head;let s=sw[i*4]+sw[i*4+1]+sw[i*4+2]||1;for(let k=0;k<3;k++)sw[i*4+k]/=s}
+      const nw=h+(1-h)*old,rest=1-old;
+      for(let k=0;k<4;k++)if(k!==slot)sw[i*4+k]*=rest>1e-6?(1-nw)/rest:0;
+      sw[i*4+slot]=nw;
+      // keep head influence out of slot 3, which the jaw may take over
+      if(slot===3){const t=sw[i*4+2];si[i*4+3]=si[i*4+2];sw[i*4+3]=t;si[i*4+2]=PN.head;sw[i*4+2]=nw}
+      if(nw>.5)vDom[i]=PN.head}
+  }
   // jaw weights
   let jawVerts=0;
   if(name==='npc'){
@@ -1066,6 +1123,7 @@ async function loadModel(name){
       jawVerts++;
     }
   }
+  const hands=name==='player'?rigHands(rig,p,si,sw,vDom):null;
   geo.setAttribute('skinIndex',new THREE.Uint16BufferAttribute(si,4));geo.setAttribute('skinWeight',new THREE.Float32BufferAttribute(sw,4));
   geo.setAttribute('color',new THREE.BufferAttribute(new Float32Array(n*3).fill(1),3));
   // triangle dominants
@@ -1075,7 +1133,7 @@ async function loadModel(name){
   const partVerts=Array.from({length:NP},()=>[]);for(let i=0;i<n;i++)partVerts[vDom[i]].push(i);
   // material pieces
   const m0=mesh.material;
-  const info={name,geo,idx,vDom,tDom,rig,partVerts,tris,map:m0.map,mr:m0.metalnessMap||m0.roughnessMap,jawVerts};
+  const info={name,hands,geo,idx,vDom,tDom,rig,partVerts,tris,map:m0.map,mr:m0.metalnessMap||m0.roughnessMap,jawVerts};
   // limb radii (for cap discs): per part, measure mean distance of dominant vertices to its segment
   info.rad=new Float32Array(NP);const cnt=new Float32Array(NP);
   for(let i=0;i<n;i+=3){const b=vDom[i];tmp.fromBufferAttribute(p,i);let d=1e9;for(const [A,B] of rig.segs[b]){const dd=segDist(tmp,A,B);if(dd<d)d=dd}info.rad[b]+=d;cnt[b]++}
@@ -1248,11 +1306,29 @@ class Char{
     this.root=new THREE.Group();scene.add(this.root);
     this.bones=this.parts.map((p,i)=>{const b=new THREE.Bone();b.position.copy(p.joint);this.root.add(b);return b});
     if(M.name==='npc'){const jb=new THREE.Bone();this.jawBone=jb;this.bones[PN.head].add(jb);jb.position.copy(M.face.jawPivot).sub(this.parts[PN.head].joint);this.bones.push(jb)}
+    if(M.hands){
+      const abs=[];this.parts.forEach((p,i)=>abs[i]=p.joint);
+      for(const f of M.hands.bones){const b=new THREE.Bone();b.position.copy(f.pos).sub(abs[f.parent]);this.bones[f.parent].add(b);abs.push(f.pos);this.bones.push(b)}
+      this.curl=[[.15,.15,.15,.15,.15],[.15,.15,.15,.15,.15]];this.curlTgt=[this.curl[0].slice(),this.curl[1].slice()];
+    }
     this.root.updateMatrixWorld(true);
     this.skeleton=new THREE.Skeleton(this.bones);
     const mesh=new THREE.SkinnedMesh(g,mat);mesh.frustumCulled=false;mesh.castShadow=true;mesh.receiveShadow=true;
     mesh.bind(this.skeleton,new M4());this.root.add(mesh);this.skin=mesh;mesh.userData.char=this;
     this.wetMat=null;
+  }
+  /* ---------- fingers ---------- */
+  setFingers(a,c){
+    const H=this.model.hands;if(!H)return;
+    for(let n=0;n<H.bones.length;n++){const f=H.bones[n];if(f.a!==a)continue;this.bones[NP+n].quaternion.setFromAxisAngle(f.axis,f.max*c[f.f])}
+    this.curl[a]=c.slice();
+  }
+  updateFingers(dt){
+    if(!this.model.hands)return;
+    if(this.isPlayer&&!VR.active){const w=WEAPONS[P.wi];const v=!this.alive?.2:w.id==='fists'?(P.atk||P.atkRecent>0?1:.25):.8;for(const t of this.curlTgt)t.fill(v)}
+    else if(!this.alive)for(const t of this.curlTgt)t.fill(.2);
+    const k=1-Math.exp(-dt*22);
+    for(let a=0;a<2;a++)this.setFingers(a,this.curl[a].map((v,i)=>v+(this.curlTgt[a][i]-v)*k));
   }
   rebuildIndex(){
     const src=this.model.geo.index.array;let n=0;
@@ -1769,7 +1845,7 @@ class Char{
     for(const a of this.attach){const b=P[a.part].body;if(!b){continue}bq(b,_qA);a.obj.position.copy(a.lp).applyQuaternion(_qA).add(_vA.set(b.position.x,b.position.y,b.position.z));a.obj.quaternion.copy(_qA).multiply(a.lq)}
   }
   update(dt){
-    this.updateFace(dt);this.syncMesh();
+    this.updateFace(dt);this.updateFingers(dt);this.syncMesh();updateFaceRig(this,dt);
     if(this.state===CharStates.DEAD||!this.alive){}
   }
   get pelvisPos(){return bp(this.parts[0].body||this.parts[2].body,new V3())}
@@ -1975,6 +2051,104 @@ function paintAll(ch,center,radius,amt,col){ // explosion charring
     const d=_vA.distanceTo(center);if(d<radius){const w=(1-d/radius)*amt;cl.setXYZ(i,lerp(cl.getX(i),col.r,w),lerp(cl.getY(i),col.g,w),lerp(cl.getZ(i),col.b,w))}}
   cl.needsUpdate=true;
 }
+/* ---------- face point rig (NPC): control points that dent, wobble, swell and bruise ---------- */
+function faceRigModel(M){
+  if(M.faceRig)return M.faceRig;
+  const F=M.face,pos=M.geo.attributes.position,nor=M.geo.attributes.normal,verts=M.partVerts[PN.head];
+  const topY=Math.max(...verts.map(i=>pos.getY(i)));
+  const spec=[[0,F.browY+.038],[.034,F.browY+.03],[.024,F.browY],[.052,F.browY-.003],[F.eyeX,F.eyeY],[.062,F.eyeY-.004],
+    [0,F.eyeY],[0,(F.eyeY+F.noseY)/2],[0,F.noseY],[F.nostrilX,F.noseY-.005],[.046,F.eyeY-.026],[.03,F.noseY],
+    [.056,F.noseY-.012],[.046,F.mouthY+.004],[0,F.mouthY+.01],[0,F.mouthY-.01],[.016,F.mouthY+.007],[.016,F.mouthY-.008],[.03,F.mouthY],
+    [0,F.chinY+.016],[.028,F.chinY+.018],[.052,F.mouthY-.026],[0,topY-.025],[.045,topY-.035]];
+  const pts=[];
+  const near=(t)=>{let b=-1,bd=1e9;for(const i of verts){const d=(pos.getX(i)-t.x)**2+(pos.getY(i)-t.y)**2+(pos.getZ(i)-t.z)**2;if(d<bd){bd=d;b=i}}return b};
+  const add=(x,y,z)=>{let i;
+    if(z===undefined){let bz=-1e9;for(const k of verts)if(Math.abs(pos.getX(k)-x)<.011&&Math.abs(pos.getY(k)-y)<.011&&pos.getZ(k)>bz){bz=pos.getZ(k);i=k}if(i===undefined)i=near(new V3(x,y,.12))}
+    else i=near(new V3(x,y,z));
+    pts.push({p:new V3(pos.getX(i),pos.getY(i),pos.getZ(i)),n:new V3(nor.getX(i),nor.getY(i),nor.getZ(i)).normalize()})};
+  for(const [x,y] of spec){add(x,y);if(x)add(-x,y)}
+  for(const s of [1,-1]){add(s*.085,F.eyeY,.03);add(s*.095,F.eyeY-.012,-.01);add(s*.08,F.browY+.02,-.03);add(s*.066,F.chinY+.04,.02)}
+  add(0,F.browY,-.12);add(0,F.eyeY-.03,-.11);
+  // skin weights of every head vertex to its 4 closest control points
+  const N=verts.length,wi=new Uint8Array(N*4),ww=new Float32Array(N*4),sig=.0165;
+  verts.forEach((v,n)=>{const x=pos.getX(v),y=pos.getY(v),z=pos.getZ(v);
+    const L=pts.map((c,i)=>[Math.exp(-((x-c.p.x)**2+(y-c.p.y)**2+(z-c.p.z)**2)/(2*sig*sig)),i]).sort((a,b)=>b[0]-a[0]).slice(0,4);
+    const sum=L.reduce((t,l)=>t+l[0],0),fade=Math.min(1,sum*1.8)*smooth(sat((y-F.chinY+.012)/.03));
+    L.forEach((l,k)=>{wi[n*4+k]=l[1];ww[n*4+k]=sum>1e-6?l[0]/sum*fade:0})});
+  // welded triangle list for normal updates
+  const key=new Map(),weld=new Int32Array(pos.count).fill(-1);let nk=0;
+  const id=i=>{if(weld[i]>=0)return weld[i];const k=Math.round(pos.getX(i)*4000)+','+Math.round(pos.getY(i)*4000)+','+Math.round(pos.getZ(i)*4000);let w=key.get(k);if(w===undefined){w=nk++;key.set(k,w)}return weld[i]=w};
+  const head=new Set(verts),idx=M.geo.index.array,tri=[];
+  verts.forEach(id);
+  for(let t=0;t<idx.length;t+=3)if(head.has(idx[t])||head.has(idx[t+1])||head.has(idx[t+2])){tri.push(idx[t],idx[t+1],idx[t+2]);id(idx[t]);id(idx[t+1]);id(idx[t+2])}
+  const R={pts,verts,wi,ww,weld,nk,tri};R.bindN=faceNormals(R,pos);
+  return M.faceRig=R;
+}
+function faceNormals(R,pos){
+  const out=new Float32Array(R.nk*3),t=R.tri,a=new V3(),b=new V3(),c=new V3();
+  for(let i=0;i<t.length;i+=3){a.fromBufferAttribute(pos,t[i]);b.fromBufferAttribute(pos,t[i+1]);c.fromBufferAttribute(pos,t[i+2]);c.sub(b);a.sub(b);c.cross(a);
+    for(let k=0;k<3;k++){const w=R.weld[t[i+k]]*3;out[w]+=c.x;out[w+1]+=c.y;out[w+2]+=c.z}}
+  for(let i=0;i<out.length;i+=3){const l=Math.hypot(out[i],out[i+1],out[i+2])||1;out[i]/=l;out[i+1]/=l;out[i+2]/=l}
+  return out;
+}
+const BRUISE=new THREE.Color(.28,.08,.24),BRUISE_RED=new THREE.Color(.58,.11,.12);
+function faceHit(ch,point,dir,strength){
+  if(ch.model.name!=='npc'||!ch.parts[PN.head].body)return;
+  const M=ch.model,R=faceRigModel(M),part=ch.parts[PN.head],F=M.face;
+  const st=ch.fr||(ch.fr={dmg:R.pts.map(()=>new V3()),wob:R.pts.map(()=>new V3()),vel:R.pts.map(()=>new V3()),swell:new Float32Array(R.pts.length),want:new Float32Array(R.pts.length),hits:0,t:0,kick:new V3(),kickV:new V3(),active:true});
+  // impact into bind space (works on a severed head too, using the last head pose)
+  const bq_=bq(part.body,new Q4()).invert();const q=worldToLocal(part,point).add(part.center);const d=dir.clone().applyQuaternion(bq_).normalize();
+  // first piece of face the fist meets along its path
+  const pos=M.geo.attributes.position,nor=M.geo.attributes.normal;let hit=-1,best=1e9;const v=new V3();
+  for(const i of R.verts){v.fromBufferAttribute(pos,i).sub(q);const t=v.dot(d);const perp=Math.sqrt(Math.max(0,v.lengthSq()-t*t));if(perp<.028&&t<best){best=t;hit=i}}
+  if(hit<0){let bd=1e9;for(const i of R.verts){const dd=v.fromBufferAttribute(pos,i).distanceToSquared(q);if(dd<bd){bd=dd;hit=i}}}
+  const c=new V3().fromBufferAttribute(pos,hit),cn=new V3().fromBufferAttribute(nor,hit).normalize();
+  const push=d.clone().multiplyScalar(.65).addScaledVector(cn,-.8).normalize();
+  const depth=.017*strength;
+  R.pts.forEach((p,i)=>{const r=p.p.distanceTo(c);
+    if(r<.075){const f=Math.exp(-(r*r)/(2*.025*.025));
+      st.dmg[i].addScaledVector(push,depth*f);st.vel[i].addScaledVector(push,depth*f*38);
+      const m=st.dmg[i].length(),max=.036;if(m>max)st.dmg[i].multiplyScalar(max/m);
+      if(r>.032){const ring=Math.exp(-((r-.048)**2)/(2*.012*.012));st.dmg[i].addScaledVector(p.n,depth*.18*ring);st.vel[i].addScaledVector(p.n,depth*ring*16)}
+      st.want[i]=Math.min(.009,st.want[i]+.0035*strength*Math.exp(-((r-.022)**2)/(2*.016*.016)))}
+    else{st.vel[i].addScaledVector(push,depth*3)}});
+  st.hits++;st.t=0;st.active=true;
+  // head snaps with the blow, jaw drops
+  const lever=c.clone().sub(part.center);if(lever.lengthSq()<1e-4)lever.set(0,0,.1);
+  const axis=lever.normalize().cross(d);if(axis.lengthSq()<.04)axis.set(-1,0,0);axis.normalize().applyQuaternion(bq_.invert());
+  st.kickV.addScaledVector(axis,5*Math.min(2,strength));
+  ch.jawKick=Math.min(.45,(ch.jawKick||0)+.16*strength);
+  // bruises, and blood from nose / mouth
+  paintBind(ch,PN.head,c,.034,.45*strength,st.hits>2?BRUISE:BRUISE_RED);
+  if(st.hits>1)paintBind(ch,PN.head,c,.017,.28*strength,BRUISE);
+  const nose=c.distanceTo(new V3(0,F.noseY,c.z))<.03,mouth=Math.abs(c.y-F.mouthY)<.025&&Math.abs(c.x)<.045;
+  if(nose||mouth||st.hits===4){const y=nose?F.noseY-.014:F.mouthY-.008;
+    for(let k=0;k<4;k++)paintBind(ch,PN.head,new V3((nose?(k%2?1:-1)*F.nostrilX:rnd(-.015,.015)),y-k*.011,c.z),.012,.9);
+    const lp=new V3(0,y,c.z-.005).sub(part.center);ch.addBleeder(PN.head,lp,new V3(0,-.3,1).applyQuaternion(bq(part.body,new Q4())),.35,false,6)}
+}
+function updateFaceRig(ch,dt){
+  if(ch.jawBone&&!ch.face){ch.jawKick=Math.max(0,(ch.jawKick||0)-dt*.35);const broken=ch.fr&&ch.fr.hits>5?.12:0;ch.jawBone.quaternion.setFromAxisAngle(new V3(1,0,0),ch.jawKick+broken);ch.jawBone.updateMatrixWorld(true)}
+  const st=ch.fr;if(!st)return;
+  const R=ch.model.faceRig,n=Math.max(1,Math.ceil(Math.min(dt,.1)/(1/90))),h=Math.min(dt,.1)/n;
+  for(let s=0;s<n;s++){
+    st.kickV.addScaledVector(st.kick,-170*h).multiplyScalar(Math.exp(-13*h));st.kick.addScaledVector(st.kickV,h);
+    if(st.active)for(let i=0;i<R.pts.length;i++){st.vel[i].addScaledVector(st.wob[i],-850*h).multiplyScalar(Math.exp(-11*h));st.wob[i].addScaledVector(st.vel[i],h)}
+  }
+  const ang=Math.min(.5,st.kick.length());
+  if(ang>.002&&ch.animated&&!ch.hideHead){const b=ch.bones[PN.head];b.quaternion.premultiply(new Q4().setFromAxisAngle(st.kick.clone().normalize(),ang));b.updateMatrixWorld(true)}
+  if(!st.active)return;
+  st.t+=dt;let moving=st.t<1.2;
+  for(let i=0;i<R.pts.length;i++){st.swell[i]+=(st.want[i]-st.swell[i])*(1-Math.exp(-dt*.9));if(st.want[i]-st.swell[i]>.0004)moving=true}
+  const off=R.pts.map((p,i)=>st.dmg[i].clone().add(moving?st.wob[i]:new V3()).addScaledVector(p.n,st.swell[i]));
+  const bind=ch.model.geo.attributes.position,bn=ch.model.geo.attributes.normal,pos=ch.geo.attributes.position,nor=ch.geo.attributes.normal;
+  R.verts.forEach((v,k)=>{let x=bind.getX(v),y=bind.getY(v),z=bind.getZ(v);
+    for(let j=0;j<4;j++){const w=R.ww[k*4+j];if(!w)continue;const o=off[R.wi[k*4+j]];x+=o.x*w;y+=o.y*w;z+=o.z*w}
+    pos.setXYZ(v,x,y,z)});
+  const cur=faceNormals(R,pos),tmp=new V3();
+  for(const v of R.verts){const w=R.weld[v]*3;tmp.set(bn.getX(v)+(cur[w]-R.bindN[w])*1.25,bn.getY(v)+(cur[w+1]-R.bindN[w+1])*1.25,bn.getZ(v)+(cur[w+2]-R.bindN[w+2])*1.25).normalize();nor.setXYZ(v,tmp.x,tmp.y,tmp.z)}
+  pos.needsUpdate=true;nor.needsUpdate=true;
+  st.active=moving;
+}
 function dentVerts(ch,partIdx,lp,radius,depth){
   const verts=ch.model.partVerts[partIdx];const pos=ch.geo.attributes.position;const c=ch.parts[partIdx].center;let chg=false;const r2=radius*radius;
   for(const v of verts){const dx=pos.getX(v)-lp.x,dy=pos.getY(v)-lp.y,dz=pos.getZ(v)-lp.z;const d=dx*dx+dy*dy+dz*dz;if(d<r2){const w=(1-d/r2)*depth;const tx=c.x-pos.getX(v),ty=c.y-pos.getY(v),tz=c.z-pos.getZ(v),l=Math.hypot(tx,ty,tz)||1;pos.setXYZ(v,pos.getX(v)+tx/l*w,pos.getY(v)+ty/l*w,pos.getZ(v)+tz/l*w);chg=true}}
@@ -2051,6 +2225,7 @@ function shootChar(ch,part,point,dir,o){
   if(ch.steroid>0)dmg*=.7;
   ch.lastHitBy=o.by||null;
   const lp=part.body?worldToLocal(part,point):new V3();
+  if(part.i===PN.head&&(type==='fist'||type==='blunt'))faceHit(ch,point,dir,clamp(.75+dmg/30,.9,2));
   // impulse
   if(part.body){const imp=(o.impulse||2);part.body.velocity.x+=dir.x*imp*(1/Math.max(.5,part.mass)*3);part.body.velocity.y+=dir.y*imp*(1/Math.max(.5,part.mass)*3)+.2;part.body.velocity.z+=dir.z*imp*(1/Math.max(.5,part.mass)*3);
     for(const q of ch.parts)if(q.body&&q!==part)q.body.velocity.addScaledVector(new CANNON.Vec3(dir.x,dir.y,dir.z),imp*.12/Math.max(1,q.mass)*3)}
@@ -2074,7 +2249,7 @@ function shootChar(ch,part,point,dir,o){
     paintBlood(ch,part.i,point,.1,.8);part.bloodPaint=Math.min(1,part.bloodPaint+.4);
   }
   if(type==='blunt'){
-    dentVerts(ch,part.i,lp,.09,.025*Math.min(2,dmg/10));Audio.crack(.7,point);
+    if(!(part.i===PN.head&&ch.model.name==='npc'))dentVerts(ch,part.i,lp.clone().add(part.center),.09,.025*Math.min(2,dmg/10));Audio.crack(.7,point);
     if(dmg>14&&part.i>=4&&part.i!==PN.head&&Math.random()<.7){part.broken=true;toastNear(ch,'FRACTURE')}
     if(part.i===PN.head&&dmg>40){headCrush(ch,point,dir)}
   }
@@ -2097,7 +2272,7 @@ function woundDecal(ch,part,lp,dir,r){
 }
 function headCrush(ch,point,dir){
   ch.addBleeder(PN.head,worldToLocal(ch.parts[PN.head],point),dir.clone().multiplyScalar(-1),1,true,40);bloodBurst(point,30,5);ch.kill('skull crushed');
-  dentVerts(ch,PN.head,worldToLocal(ch.parts[PN.head],point).add(ch.parts[PN.head].center).sub(ch.parts[PN.head].center),.13,.05);
+  if(ch.model.name==='npc'){faceHit(ch,point,dir,1.8)}else dentVerts(ch,PN.head,worldToLocal(ch.parts[PN.head],point).add(ch.parts[PN.head].center),.13,.05);
 }
 
 /* ---------- pieces (severed, skinned) ---------- */
@@ -2147,7 +2322,7 @@ function severPart(ch,partIdx,o={}){
   if(!tris.length)return null;
   // physics snapshot
   const body=P.body;const ids=sCut>0?chain:[partIdx,...chain];
-  const bonePos=ch.bones.map(b=>b.position.clone()),boneQ=ch.bones.map(b=>b.quaternion.clone());
+  ch.root.updateMatrixWorld(true);const bonePos=ch.bones.map(b=>b.getWorldPosition(new V3())),boneQ=ch.bones.map(b=>b.getWorldQuaternion(new Q4()));
   const vel=new V3(body.velocity.x,body.velocity.y,body.velocity.z);
   const bpos=bp(body,new V3()),bquat=bq(body,new Q4());const bqi=bquat.clone().invert();
   let mass=0;const shapes=[];
@@ -2360,7 +2535,7 @@ function degloveLimb(ch,root,dir){
   const chain=descendants(root);ensureLimbInternals(ch,root);
   // skin glove piece = all limb tris, but limb bodies stay (bone+muscle remain attached to the socket)
   const model=ch.model;const tris=[];for(let t=0;t<ch.triCount;t++)if(ch.triAlive[t]&&chain.includes(model.tDom[t]))tris.push(t);
-  const bonePos=ch.bones.map(b=>b.position.clone()),boneQ=ch.bones.map(b=>b.quaternion.clone());
+  ch.root.updateMatrixWorld(true);const bonePos=ch.bones.map(b=>b.getWorldPosition(new V3())),boneQ=ch.bones.map(b=>b.getWorldQuaternion(new Q4()));
   const hand=ch.parts[chain[chain.length-1]];const P=ch.parts[root];
   const skin=makePieceSkin(ch,tris);
   // glove body: a soft box along the limb, spawned at the limb's current pose
@@ -3310,11 +3485,13 @@ const VR=(()=>{
     const dir=vel.clone().normalize(),pts=[tip,h.pos.clone().addScaledVector(d,len*.6),h.pos.clone().addScaledVector(d,len*.3)];
     const mult=(P.steroid>0?(w.id==='fists'?3:1.6):1)*clamp(speed/3.5,.4,1.6);
     for(const pt of pts){
+      // the closest body part wins, so a punch to the face is not counted as a chest hit
+      let best=null,bs=0;
       for(const c of G.chars){if(c===P.ch)continue;for(const part of c.parts){const b=part.body;if(!b)continue;
-        if(bp(b,new V3()).distanceTo(pt)>Math.max(part.radius,part.len*.4)+.05)continue;
-        const type=w.id==='knife'?'slash':w.blunt?'blunt':'fist';
-        shootChar(c,part,pt.clone(),dir,{dmg:w.dmg*mult,type,impulse:(w.blunt?7:w.id==='fists'?4:2.5)*mult,by:P.ch});
-        emitSound(pt,.6);Audio.thud(.6,pt,120);h.cool=.35;pulse(h,.9,60);return}}
+        const r=part.i===PN.head?.125:Math.max(part.radius,part.len*.4)+.05;const sc=bp(b,new V3()).distanceTo(pt)-r;if(sc<bs){bs=sc;best={c,part}}}}
+      if(best){const type=w.id==='knife'?'slash':w.blunt?'blunt':'fist';
+        shootChar(best.c,best.part,pt.clone(),dir,{dmg:w.dmg*mult,type,impulse:(w.blunt?7:w.id==='fists'?4:2.5)*mult,by:P.ch});
+        emitSound(pt,.6);Audio.thud(.6,pt,120);h.cool=.35;pulse(h,.9,60);return}
       for(const pr of G.props){const b=pr.body;if(pr.def.pickup||hands.some(x=>x.held&&x.held.b===b))continue;b.updateAABB();const lo=b.aabb.lowerBound,hi=b.aabb.upperBound;
         if(pt.x<lo.x||pt.x>hi.x||pt.y<lo.y||pt.y>hi.y||pt.z<lo.z||pt.z>hi.z)continue;
         damageProp(pr,w.dmg*mult*1.5);if(b.type===CANNON.Body.DYNAMIC){const k=3*mult/Math.max(.5,b.mass*.1);b.velocity.x+=dir.x*k;b.velocity.y+=dir.y*k+.5;b.velocity.z+=dir.z*k}
@@ -3332,7 +3509,7 @@ const VR=(()=>{
   const basis=(f,p)=>{const x=f.clone().normalize(),y=p.clone().addScaledVector(x,-p.dot(x)).normalize();return new Q4().setFromRotationMatrix(new THREE.Matrix4().makeBasis(x,y,x.clone().cross(y)))};
   function handPose(ch,a,cq){
     const hand=ch.parts[a?PN.handR:PN.handL];
-    const bind=basis(hand.dir,new V3(0,-1,0));
+    const bind=basis(hand.dir,ch.model.hands?ch.model.hands.palm[a]:new V3(0,-1,0));
     const now=basis(new V3(0,-.25,-1).applyQuaternion(cq),new V3(a?-1:1,0,0).applyQuaternion(cq));
     return now.multiply(bind.invert());
   }
@@ -3349,6 +3526,8 @@ const VR=(()=>{
       const ax=g.axes.length>=4?g.axes[2]:g.axes[0]||0,ay=g.axes.length>=4?g.axes[3]:g.axes[1]||0;
       const b=i=>!!(g.buttons[i]&&(g.buttons[i].pressed||g.buttons[i].value>.55));
       h.now={trig:b(0),grip:b(1),stick:b(3),a:b(4),b:b(5)};
+      const an=i=>g.buttons[i]?Math.max(g.buttons[i].value||0,g.buttons[i].pressed?1:0):0;
+      h.squeeze={trig:an(0),grip:an(1),thumb:[3,4,5].some(i=>g.buttons[i]&&g.buttons[i].touched)};
       if(h.side==='left'){mx=Math.abs(ax)>.15?ax:0;my=Math.abs(ay)>.15?ay:0;run=h.now.stick}else{tx=ax;ty=ay}}
     const hit=(h,k)=>h.now[k]&&!h.btn[k],rel=(h,k)=>!h.now[k]&&h.btn[k];
     /* turning keeps the head in place */
@@ -3407,6 +3586,13 @@ const VR=(()=>{
     if(alive)for(const h of hands){if(!h.src)continue;const a=h.side==='left'?0:1;
       const wrist=h.pos.clone().addScaledVector(new V3(0,0,-1).applyQuaternion(h.quat),-WRIST);
       ch.armOv[a]={pos:wrist,handQ:handPose(ch,a,h.quat),pole:new V3(a?-.6:.6,-1,-.3).applyAxisAngle(UP,headYaw)}}
+    /* fingers follow the controller: grip closes the fist, trigger moves the index finger */
+    if(ch.curlTgt)for(const h of hands){const a=h.side==='left'?0:1,s=h.squeeze||{trig:0,grip:0};let c;
+      if(!alive||!h.src)c=[.2,.2,.2,.2,.2];
+      else if(h.item){const w=wdef(h.item);c=w&&w.gun?[.65,.3+.4*s.trig,.85,.85,.85]:[.75,.85,.85,.85,.85]}
+      else if(h.held||h.support)c=[.45,.6,.6,.6,.6];
+      else{const g=Math.max(.1,s.grip),t=Math.max(g,s.trig);c=[Math.max(g,s.trig*.6,s.thumb?.35:0),t,g,g,g]}
+      ch.curlTgt[a]=c}
     /* held weapon models follow the hands exactly */
     for(const h of hands){if(!h.model)continue;const q=h.quat.clone();const o=hands[1-h.i];
       if(o.support){const two=o.pos.clone().sub(h.pos);if(two.length()>.12)q.setFromUnitVectors(new V3(0,0,-1).applyQuaternion(h.quat),two.normalize()).multiply(h.quat)}

@@ -21,7 +21,9 @@ WebXR needs HTTPS, so opening the file from storage will not show VR.
 | Two-hand a long gun | Grip near its front with the other hand |
 | Rip a limb or head | Grab it and yank sharply, or grab with both hands and pull apart |
 | Shoot | Trigger |
-| Punch / swing | Move the hand or weapon fast |
+| Make a fist | Squeeze grip with an empty hand (away from anything grabbable) |
+| Point / pinch | Trigger curls the index finger and thumb |
+| Punch / swing | Move the hand or weapon fast; head punches dent and bruise the face |
 | Menu | B or Y (point and pull right trigger) |
 
 The menu has sitting/standing, reset height, turn style, spawn NPC, steroids, clean, reset, exit.
