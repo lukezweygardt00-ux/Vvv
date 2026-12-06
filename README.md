@@ -13,7 +13,7 @@ WebXR needs HTTPS, so opening the file from storage will not show VR.
 |---|---|
 | Move / sprint | Left stick / click it |
 | Turn | Right stick left or right (snap or smooth) |
-| Crouch (sitting mode) | Right stick down, up to stand |
+| Crouch | Right stick down, up to stand (or really duck when standing) |
 | Jump | A |
 | Reload | A (while holding a gun) or X |
 | Grab, hold, throw | Grip (release to drop or throw) |
@@ -24,11 +24,13 @@ WebXR needs HTTPS, so opening the file from storage will not show VR.
 | Make a fist | Squeeze grip with an empty hand (away from anything grabbable) |
 | Point / pinch | Trigger curls the index finger and thumb |
 | Punch / swing | Move the hand or weapon fast; head punches dent and bruise the face |
+| Cut with the knife | Draw it slowly across skin; same spot again goes deeper, trigger presses harder |
+| Chop / stab | Swing the knife fast / thrust it point first |
 | Menu | B or Y (point and pull right trigger) |
 
-The menu has sitting/standing, reset height, turn style, spawn NPC, steroids, clean, reset, exit.
+The menu has sitting/standing, reset height, turn style, spawn NPC, clean, reset, exit.
 
-## Not in VR yet
-Sawing and the syringe animation.
+## Gore
+Cuts land where the blade touches, at any angle, and layer down through skin, fat, muscle and bone. Limbs sever at the height you cut them, the neck can be slit and the torso opened or cut in half. Controllers vibrate on punches, shots, cuts, explosions and damage. There is no NPC spawn limit; very large crowds will lower the frame rate.
 
 The earlier 3D Animation Studio project is on the `backup-3d-animation-studio` branch.
