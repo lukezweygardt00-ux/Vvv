@@ -24,6 +24,7 @@ WebXR needs HTTPS, so opening the file from storage will not show VR.
 | Make a fist | Squeeze grip with an empty hand (away from anything grabbable) |
 | Point / pinch | Trigger curls the index finger and thumb |
 | Punch / swing | Move the hand or weapon fast; head punches dent and bruise the face |
+| Pick up from afar | Point an open hand at a weapon or object (a blue ring appears), then close your fist: it flies to your hand |
 | Cut with the knife | Draw it slowly across skin; same spot again goes deeper, trigger presses harder |
 | Chop / stab | Swing the knife fast / thrust it point first |
 | Menu | B or Y (point and pull right trigger) |
