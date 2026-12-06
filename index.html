@@ -61,6 +61,8 @@ button{font:inherit;color:inherit;cursor:pointer;touch-action:none;user-select:n
 #ammo small{display:block;font:600 11px system-ui;color:var(--dim);letter-spacing:.2em}
 #cross{position:absolute;left:50%;top:50%;width:18px;height:18px;margin:-9px 0 0 -9px;opacity:.85}
 #cross:before,#cross:after{content:"";position:absolute;background:#fff;box-shadow:0 0 3px #000}
+#cross.hit{opacity:1;transform:rotate(45deg) scale(1.35);filter:drop-shadow(0 0 4px #f33)}#cross.kill{opacity:1;transform:rotate(45deg) scale(1.7);filter:drop-shadow(0 0 6px #f00) saturate(3)}
+#cross{transition:transform .08s}
 #cross:before{left:8px;top:0;width:2px;height:18px;clip-path:polygon(0 0,100% 0,100% 35%,0 35%,0 65%,100% 65%,100% 100%,0 100%)}
 #cross:after{top:8px;left:0;height:2px;width:18px;clip-path:polygon(0 0,35% 0,35% 100%,0 100%,65% 100%,65% 0,100% 0,100% 100%)}
 #toast{position:absolute;left:50%;top:calc(14px + var(--safe-t));transform:translateX(-50%);font:700 13px system-ui;letter-spacing:.1em;text-transform:uppercase;background:rgba(0,0,0,.7);border:1px solid #444;padding:7px 14px;border-radius:20px;opacity:0;transition:opacity .25s;max-width:70vw;text-align:center}
@@ -631,6 +633,15 @@ function charMask(i){return ALLM&~(GRP.DEBRIS|GRP.PIECE|charGroup(i))}
 })();
 
 /* ---------- fixed-step helper ---------- */
+/* nothing is allowed to move fast enough to skip through a floor, wall or prop in one step */
+const MAX_V=26,MAX_W=22;
+function clampBody(b){if(!b||b.type!==CANNON.Body.DYNAMIC)return;const v=b.velocity,l=v.length();if(l>MAX_V)v.scale(MAX_V/l,v);const w=b.angularVelocity,m=w.length();if(m>MAX_W)w.scale(MAX_W/m,w);
+  if(b.position.y<-.5){b.position.y=.3;v.y=0}}
+function clampSpeeds(){for(const c of G.chars)for(const q of c.parts)clampBody(q.body);for(const p of G.props)clampBody(p.body);for(const pc of G.pieces)clampBody(pc.body)}
+/* keep the room playable: old corpses are removed once too many pile up (never one you are holding) */
+const MAX_CORPSES=14;
+function trimCorpses(){const dead=G.chars.filter(c=>!c.alive&&!c.isPlayer&&c!==P.ch&&!(grabber.char===c)&&!(VR.holding&&VR.holding(c)));
+  while(dead.length>MAX_CORPSES){const o=dead.shift();FX.puffDust(o.parts[0].body?bp(o.parts[0].body,new V3()):new V3(),6,.5,[.4,.1,.1]);removeChar(o)}}
 function stepPhysics(dt){
   G.acc+=Math.min(dt,0.1);
   let n=0;
@@ -639,6 +650,7 @@ function stepPhysics(dt){
     for(const p of G.props)p.pre&&p.pre(G.fixed);
     for(const pc of G.pieces)pc.pre&&pc.pre(G.fixed);
     if(grabber.pre)grabber.pre(G.fixed);
+    clampSpeeds();
     G.stepping=true;try{world.step(G.fixed)}finally{G.stepping=false;while(_removeLater.length)_removeNow(_removeLater.pop())}G.pt=(G.pt||0)+G.fixed;if(typeof contactScan==='function')contactScan();
     for(const c of G.chars)c.postPhysics(G.fixed);
     G.acc-=G.fixed;n++;
@@ -2279,8 +2291,11 @@ Char.prototype.applyBleeding=function(dt){
 
 /* ---------- generic hit ---------- */
 const PART_DMG=[1,1,1.25,2.2,.45,.4,.3,.45,.4,.3,.6,.5,.3,.6,.5,.3];
+let _hmT=0;
+function hitMarker(kill){const c=$('cross');if(!c)return;c.className=kill?'kill':'hit';clearTimeout(_hmT);_hmT=setTimeout(()=>{c.className=''},kill?260:110);Audio.tone&&Audio.tone(kill?420:900,.05,{type:'triangle',vol:kill?.22:.12})}
 function shootChar(ch,part,point,dir,o){
   if(!ch||!part||ch.removed)return;
+  const _wasAlive=ch.alive;
   const type=o.type||'bullet';let dmg=(o.dmg||10)*(PART_DMG[part.i]||1);
   ch.lastHitBy=o.by||null;
   const lp=part.body?worldToLocal(part,point):new V3();
@@ -2321,8 +2336,12 @@ function shootChar(ch,part,point,dir,o){
     if(o.close&&part.i>=PN.uArmL&&part.i!==PN.chest&&part.i!==PN.spine&&part.i!==PN.pelvis&&Math.random()<.6)severPart(ch,part.i===PN.handL||part.i===PN.handR?part.i:(CHILDREN[part.i][0]>=0?part.i:part.i),{point});}
   if(part.i===PN.head&&(type==='bullet'||type==='ak'||type==='pistol')&&part.hp<=0)ch.kill('headshot');
   if(part.i===PN.chest||part.i===PN.spine){ch.chestDmg=(ch.chestDmg||0)+dmg*(type==='slash'||type==='stab'?2.2:1);if(ch.chestDmg>60&&!ch.torsoOpen&&!ch.isPlayer)openTorso(ch,point,dir)}
+  /* blunt force: bruising on every hit, and a limb is torn off only above a clear force threshold */
+  if(type==='blunt'||type==='fist'){if(part.i!==PN.head)paintBind(ch,part.i,lp.clone().add(part.center),type==='blunt'?.07:.045,type==='blunt'?.5:.3,BRUISE_RED);
+    if(type==='blunt'&&(o.dmg||0)>=44&&part.hp<=0&&part.body&&part.i>=PN.uArmL&&part.i!==PN.head&&part.i!==PN.chest&&part.i!==PN.spine&&part.i!==PN.pelvis)severPart(ch,part.i,{point});}
   if(ch.health<=0&&ch.alive)ch.kill('trauma');
   ch.wounds++;
+  if(o.by&&o.by===P.ch&&!ch.isPlayer)hitMarker(_wasAlive&&!ch.alive);
 }
 function toastNear(ch,msg){if(ch.isPlayer)toast(msg);}
 function woundDecal(ch,part,lp,dir,r){
@@ -3633,6 +3652,7 @@ function frame(now){
       if(!VR.active)updateCamera(dtr);if(selBox)selBox.update();
       autoT+=dtr;if(autoT>45){autoT=0;DB.put('auto',snapshot())}
       if(G.frame%20===0)updSpCount();
+      if(G.frame%90===0)trimCorpses();
       if(S.dbg){dbgEl.textContent=G.chars.map(c=>`${c.name} ${c.pers} ${CharStates&&Object.keys(CharStates).find(k=>CharStates[k]===c.state)} hp${c.health|0} bl${c.blood|0} pain${c.pain.toFixed(1)} fear${c.fear.toFixed(1)} ${c.ai?c.ai.mode:''}`).join('\n')}else dbgEl.textContent='';
       // HUD
       const p=P.ch;if(p){$('hpBar').style.width=clamp(p.health,0,100)+'%';$('stBar').style.width=clamp(p.stamina,0,100)+'%';$('blBar').style.width=clamp(p.blood/p.bloodMax*100,0,100)+'%'}
