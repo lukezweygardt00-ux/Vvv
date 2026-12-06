@@ -1867,9 +1867,18 @@ class Char{
       const src=this.boneSrc[i];const b=P[src].body;if(!b){continue}
       const bone=this.bones[i];_vA.copy(this.boneRel[i]).applyQuaternion(bq(b,_qA));
       bone.position.set(b.position.x+_vA.x,b.position.y+_vA.y,b.position.z+_vA.z);bone.quaternion.copy(_qA);
+      const pa=P[i].p;
+      if(pa>=0&&src===i&&this.boneSrc[pa]===pa&&P[pa].body){const pb=this.bones[pa];
+        _vFK.copy(P[i].joint).sub(P[pa].joint).applyQuaternion(pb.quaternion).add(pb.position);
+        _vA.copy(bone.position).sub(_vFK);const gap=_vA.length();if(gap>JOINT_GIVE)bone.position.copy(_vFK).addScaledVector(_vA,JOINT_GIVE/gap)}
       if(this.stretch&&this.stretch[i]){bone.scale.set(1,this.stretch[i],1)}else if(bone.scale.y!==1)bone.scale.set(1,1,1);
     }
     if(this.hideHead)this.bones[PN.head].scale.setScalar(.001);else if(!(this.stretch&&this.stretch[PN.head]))this.bones[PN.head].scale.setScalar(1);
+    /* headset view: sit the player's own torso back from the eyes (arms and legs are untouched, so no gaps) */
+    if(this.torsoBack){const t=this.torsoBack;for(const [i,k] of [[PN.spine,.55],[PN.chest,1]])this.bones[i].position.addScaledVector(t,k);this.bones[PN.chest].scale.set(.92,1,.78);
+      /* the hidden head collapses to a point: tuck that point down into the chest so it never pokes into view */
+      const c=this.bones[PN.chest];this.bones[PN.head].position.copy(P[PN.head].joint).sub(P[PN.chest].joint).multiplyScalar(.3).applyQuaternion(c.quaternion).add(c.position).addScaledVector(t,.5)}
+    else if(this.isPlayer&&!this.hideHead)this.bones[PN.chest].scale.set(1,1,1);
     this.root.updateMatrixWorld(true);
     for(const a of this.attach){const b=P[a.part].body;if(!b){continue}bq(b,_qA);a.obj.position.copy(a.lp).applyQuaternion(_qA).add(_vA.set(b.position.x,b.position.y,b.position.z));a.obj.quaternion.copy(_qA).multiply(a.lq)}
   }
@@ -2309,6 +2318,24 @@ function headCrush(ch,point,dir){
 }
 
 /* ---------- pieces (severed, skinned) ---------- */
+/* bone transforms for a severed piece: its own joints are closed up and every bone that stayed on the body
+   moves rigidly with the cut part, so a yanked limb can never drag strands of skin back to the torso */
+function pieceBones(ch,r,chain,bonePos,boneQ){
+  const own=new Set([r,...chain]);
+  const h0=bonePos[PN.head].clone(),hq0=boneQ[PN.head].clone();
+  const R=ch.parts[r];if(R.body){boneQ[r]=bq(R.body,new Q4());bonePos[r]=R.joint.clone().sub(R.center).applyQuaternion(boneQ[r]).add(bp(R.body,new V3()))} /* where the hand really has it */
+  for(const c of [...chain].sort((a,b)=>a-b)){const pa=ch.parts[c].p;if(!own.has(pa))continue;
+    bonePos[c]=ch.parts[c].joint.clone().sub(ch.parts[pa].joint).applyQuaternion(boneQ[pa]).add(bonePos[pa])}
+  if(own.has(PN.head)&&ch.jawBone){const j=NP,d=boneQ[PN.head].clone().multiply(hq0.invert()); /* the jaw travels with its head */
+    bonePos[j].sub(h0).applyQuaternion(d).add(bonePos[PN.head]);boneQ[j].premultiply(d)}
+  const inv=ch.skeleton.boneInverses,one=new V3(1,1,1);
+  const base=new M4().compose(bonePos[r],boneQ[r],one).multiply(inv[r]);
+  for(let b=0;b<bonePos.length;b++){
+    if(own.has(b))continue;
+    if(b>=NP&&(ch.isPlayer||own.has(PN.head)))continue; /* jaw and fingers stay with their owner */
+    const m=base.clone().multiply(inv[b].clone().invert()),sc=new V3();m.decompose(bonePos[b],boneQ[b],sc)}
+}
+const JOINT_GIVE=.02,_vFK=new V3();
 function makePieceSkin(ch,tris,frozen){
   const g=new THREE.BufferGeometry();const src=ch.model.geo.index.array,ia=new Uint32Array(tris.length*3);
   tris.forEach((t,k)=>{ia[k*3]=src[t*3];ia[k*3+1]=src[t*3+1];ia[k*3+2]=src[t*3+2]});
@@ -2557,6 +2584,7 @@ function severPart(ch,partIdx,o={}){
   // physics snapshot
   const body=P.body;const ids=sCut>0?chain:[partIdx,...chain];
   ch.root.updateMatrixWorld(true);const bonePos=ch.bones.map(b=>b.getWorldPosition(new V3())),boneQ=ch.bones.map(b=>b.getWorldQuaternion(new Q4()));
+  pieceBones(ch,partIdx,chain,bonePos,boneQ);
   const vel=new V3(body.velocity.x,body.velocity.y,body.velocity.z);
   const bpos=bp(body,new V3()),bquat=bq(body,new Q4());const bqi=bquat.clone().invert();
   let mass=0;const shapes=[];
@@ -3501,7 +3529,7 @@ const VR=(()=>{
   const S_=Object.assign({seated:true,smoothTurn:false},(()=>{try{return JSON.parse(localStorage.getItem('gbs_vr')||'{}')}catch(e){return{}}})());
   const persist=()=>{try{localStorage.setItem('gbs_vr',JSON.stringify(S_))}catch(e){}};
   const EYE=1.62,WRIST=.07;
-  const rig=new THREE.Group();let ready=false,on=false,yaw=0,offY=0,calib=0,snapReady=true,crouchOn=false,CROUCH_DROP=.55,sitCrouch=0,lastChar=null,panel=null,laser=null,hud=null,hudT=0;
+  const rig=new THREE.Group();let ready=false,on=false,yaw=0,offY=0,calib=0,snapReady=true,crouchOn=false,CROUCH_DROP=.55,sitCrouch=0,lastChar=null,panel=null,laser=null,hud=null,hudT=0,lastHp=100,hurtT=0;
   const mkHand=i=>({i,side:null,grip:null,ray:null,src:null,pos:new V3(),quat:new Q4(),prevTip:null,item:null,model:null,held:null,btn:{},cool:0,axes:[0,0]});
   const hands=[mkHand(0),mkHand(1)];
   /* holsters: offsets from the head in body space (x = player's left) */
@@ -3610,7 +3638,7 @@ const VR=(()=>{
     ses.addEventListener('end',exit);
   }
   function exit(){
-    on=false;body=null;if(P.ch)P.ch.vrVel=null;reset();panel.m.visible=hud.m.visible=laser.visible=false;
+    on=false;body=null;if(P.ch){P.ch.vrVel=null;P.ch.torsoBack=null}reset();panel.m.visible=hud.m.visible=laser.visible=false;
     scene.add(camera);rig.position.set(0,0,0);rig.rotation.set(0,0,0);camera.near=.1;camera.fov=68;camera.updateProjectionMatrix();
     CAM.mode='tp';CAM.posInit=CAM.eyeInit=false;if(P.ch)P.ch.hideHead=false;setWeapon(P.wi);show('hud',true);$('vrBtn').style.display='';updatePointScale();
   }
@@ -3764,6 +3792,7 @@ const VR=(()=>{
     const f=new V3(Math.sin(headYaw),0,Math.cos(headYaw)),r=new V3(-f.z,0,f.x);
     ch.intent.move.set(0,0,0).addScaledVector(f,-my).addScaledVector(r,mx);ch.intent.run=run||Math.hypot(mx,my)>.92;ch.intent.face=headYaw;ch.yawRate=12;
     ch.intent.lookYaw=0;ch.intent.lookPitch=0;ch.hideHead=true;
+    {const k=.11+.07*sitCrouch;ch.torsoBack=ch.alive&&ch.animated?(ch.torsoBack||new V3()).set(-f.x*k,-.04-.06*sitCrouch,-f.z*k):null}
     if(alive){ch.yaw=headYaw;
       const duck=Math.max(0,EYE-(local.y+offY)-(S_.seated?.18:0));ch.crouchTarget=clamp((duck+sitCrouch*CROUCH_DROP)/(ch.standH*.3),0,1.65)}
     const off=local.clone().setY(0).applyAxisAngle(UP,yaw);
@@ -3776,7 +3805,7 @@ const VR=(()=>{
       body.addScaledVector(vel,dt);
       if(prevLocal){const d=local.clone().sub(prevLocal).setY(0).applyAxisAngle(UP,yaw);if(d.length()<.3)body.add(d)}
       ch.keepClear(body);
-      pel.x=body.x-f.x*.1;pel.z=body.z-f.z*.1;ch.parts[0].body.velocity.set(vel.x,0,vel.z);ch.vrVel=vel;
+      const back=.12+.1*sitCrouch;pel.x=body.x-f.x*back;pel.z=body.z-f.z*back;ch.parts[0].body.velocity.set(vel.x,0,vel.z);ch.vrVel=vel;
       rig.position.x=body.x-off.x;rig.position.z=body.z-off.z;
     }else{body=null;ch.vrVel=null}
     prevLocal=local.clone();
@@ -3817,15 +3846,18 @@ const VR=(()=>{
       if(!alive||!h.src)c=[.2,.2,.2,.2,.2];
       else if(h.item){const w=wdef(h.item);c=w&&w.gun?[.65,.3+.4*s.trig,.85,.85,.85]:[.75,.85,.85,.85,.85]}
       else if(h.held||h.support)c=[.45,.6,.6,.6,.6];
-      else{const g=Math.max(.1,s.grip),t=Math.max(g,s.trig);c=[Math.max(g,s.trig*.6,s.thumb?.35:0),t,g,g,g]}
+      else{const g=Math.max(.24,s.grip),t=Math.max(g,s.trig);c=[Math.max(g,s.trig*.6,s.thumb?.35:0),t,g,g,g]}
       ch.curlTgt[a]=c}
     /* held weapon models follow the hands exactly */
     for(const h of hands){if(!h.model)continue;const q=h.quat.clone();const o=hands[1-h.i];
       if(o.support){const two=o.pos.clone().sub(h.pos);if(two.length()>.12)q.setFromUnitVectors(new V3(0,0,-1).applyQuaternion(h.quat),two.normalize()).multiply(h.quat)}
       h.model.position.copy(h.pos);h.model.quaternion.copy(q).multiply(yawQ(Math.PI))}
     /* wrist display */
-    const lh=hands.find(h=>h.side==='left'&&h.src);hud.m.visible=!!lh;
-    if(lh){hud.m.position.copy(lh.pos);hud.m.position.y+=.09;hud.m.lookAt(headW);if((hudT-=dt)<0){hudT=.15;drawHud()}}
+    const lh=hands.find(h=>h.side==='left'&&h.src);
+    if(ch.health<lastHp-.5)hurtT=2.5;lastHp=ch.health;hurtT=Math.max(0,hurtT-dt);
+    const gaze=lh?lh.pos.clone().sub(headW).normalize().dot(new V3(0,0,-1).applyQuaternion(cam.getWorldQuaternion(new Q4()))):0;
+    hud.m.visible=!!lh&&(!alive||hurtT>0||gaze>(hud.m.visible?.9:.94));
+    if(lh&&hud.m.visible){hud.m.position.copy(lh.pos);hud.m.position.y+=.09;hud.m.lookAt(headW);if((hudT-=dt)<0){hudT=.15;drawHud()}}
   }
   return {holding,init,update,enter,rumbleBoth,get active(){return on},hands,holsters,rig,settings:S_,toggleMenu,items:ITEMS,get panel(){return panel}};
 })();
